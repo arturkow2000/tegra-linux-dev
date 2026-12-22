@@ -177,6 +177,14 @@ events! {
     reloc_bounds(handle: u32, offset: u32, size: u32);
     /// TEMPORARY: two live GEM objects with the same handle.
     gem_alias(gem: u32);
+    /// A render target's pitch rounded up to a power of two: the base level
+    /// of a mipmapped texture, which the 3D blob renders at its tight pitch.
+    mip_pitch(handle: u32, offset: u32, pitch: u32, fixed: u32);
+    /// The base level of a mipmapped texture, rendered at its tight pitch
+    /// before the blob sampled it as mipmapped, laid out again.
+    mip_repitch(handle: u32, offset: u32, from: u32, to: u32, rows: u32);
+    /// Laying out a mipmapped texture again failed.
+    mip_repitch_error(handle: u32, error: s32);
     /// A job queued, ending at fence, implicitly synced with that many
     /// shared buffers.
     flush(class: u32, syncpt: u32, fence: u32, shared: u32);

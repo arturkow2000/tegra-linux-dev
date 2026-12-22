@@ -183,6 +183,31 @@ impl Memory {
         Ok(unsafe { std::slice::from_raw_parts(start, words as usize) }.to_vec())
     }
 
+    /// Moves the rows at `offset` from one pitch to a larger one, in place.
+    pub fn repitch(&self, offset: u32, from: u32, to: u32, rows: u32) -> Result<(), Errno> {
+        let cpu = self.cpu()?;
+        let end = (rows as usize)
+            .checked_mul(to as usize)
+            .and_then(|n| n.checked_add(offset as usize));
+        if from > to || end.is_none_or(|e| e > cpu.len) {
+            return Err(Errno::INVAL);
+        }
+        let base = cpu.addr + offset as usize;
+        // the last first: a row moves up, onto the old rows after it
+        for y in (1..rows as usize).rev() {
+            // SAFETY: both rows within the mapping, checked above; the
+            // engine is done with it, the blob doesn't read it
+            unsafe {
+                std::ptr::copy(
+                    (base + y * from as usize) as *const u8,
+                    (base + y * to as usize) as *mut u8,
+                    from as usize,
+                )
+            };
+        }
+        Ok(())
+    }
+
     fn cpu(&self) -> Result<&Mapping, Errno> {
         self.cpu.get_or_try_init(|| {
             let tegra = self.gem.tegra();
@@ -219,12 +244,23 @@ impl Drop for Mapping {
     }
 }
 
+/// What we know of a texture's layout.
+#[derive(PartialEq)]
+enum Layout {
+    /// Rendered at this pitch, not a power of two.
+    Tight(u32),
+    /// Sampled as mipmapped, every level a power of two wide.
+    Mipmapped,
+}
+
 pub struct Handle {
     id: u32,
     /// As requested by CREATE.
     size: u32,
     memory: OnceLock<Memory>,
     pin_addr: OnceLock<u32>,
+    /// The layouts of the textures at offsets in it, see stream.rs.
+    layouts: Mutex<BTreeMap<u32, Layout>>,
 }
 
 impl Handle {
@@ -234,6 +270,36 @@ impl Handle {
 
     pub fn memory(&self) -> Option<&Memory> {
         self.memory.get()
+    }
+
+    /// Marks the texture at the offset as mipmapped. Returns the pitch to
+    /// lay it out again from, if it was rendered at another one before.
+    pub fn mark_mipmapped(&self, offset: u32) -> Option<u32> {
+        match self
+            .layouts
+            .lock()
+            .unwrap()
+            .insert(offset, Layout::Mipmapped)
+        {
+            Some(Layout::Tight(pitch)) => Some(pitch),
+            _ => None,
+        }
+    }
+
+    pub fn is_mipmapped(&self, offset: u32) -> bool {
+        self.layouts.lock().unwrap().get(&offset) == Some(&Layout::Mipmapped)
+    }
+
+    /// A render target at the offset with that pitch, unless it's mipmapped.
+    pub fn rendered(&self, offset: u32, pitch: u32) {
+        let mut layouts = self.layouts.lock().unwrap();
+        if layouts.get(&offset) != Some(&Layout::Mipmapped) {
+            if pitch.is_power_of_two() {
+                layouts.remove(&offset);
+            } else {
+                layouts.insert(offset, Layout::Tight(pitch));
+            }
+        }
     }
 
     fn alloc_size(&self) -> usize {
@@ -317,6 +383,7 @@ impl Nvmap {
             size,
             memory: memory.map(OnceLock::from).unwrap_or_default(),
             pin_addr: OnceLock::new(),
+            layouts: Mutex::default(),
         });
         HANDLES.lock().unwrap().insert(h.id, Arc::downgrade(&h));
         let id = h.id;

@@ -24,7 +24,7 @@ use crate::{
     drm::{self, Gem, Syncobj, Tegra},
     events, hooks,
     nvmap::{self, Handle},
-    stream::{Cmd, Gather, Relocs, Target, Translator},
+    stream::{Cmd, Gather, MipPitch, Relocs, Target, Translator},
     sync,
 };
 
@@ -399,6 +399,10 @@ struct State {
     submit: Option<Submit>,
     /// Handles mapped for the engine, unmapped once freed.
     mappings: BTreeMap<u32, (Weak<Handle>, u32)>,
+    /// The engine's render targets, see [`MipPitch`].
+    mip: MipPitch,
+    /// The syncpoint and value the last job ends at.
+    last: Option<(u32, u32)>,
 }
 
 /// A channel of an engine, /dev/nvhost-gr2d or /dev/nvhost-gr3d, one per
@@ -694,8 +698,26 @@ impl Channel {
                         relocs: r,
                     })
                     .collect::<Vec<_>>(),
+                &mut state.mip,
             )
             .inspect_err(|_| events::flush_translate(class))?;
+
+        // textures rendered by earlier jobs, see [`MipPitch`]
+        if !job.repitch.is_empty() {
+            if let Some((syncpt, value)) = state.last {
+                let _ = self.tegra.syncpt_wait(syncpt, value, 2000);
+            }
+            for r in &job.repitch {
+                let done = r
+                    .handle
+                    .memory()
+                    .ok_or(Errno::INVAL)
+                    .and_then(|m| m.repitch(r.offset, r.from, r.to, r.rows));
+                if let Err(e) = done {
+                    events::mip_repitch_error(r.handle.id(), -e.raw_os_error());
+                }
+            }
+        }
 
         let bufs = job
             .relocs
@@ -769,6 +791,7 @@ impl Channel {
             events::sync_out_error(class, -e.raw_os_error());
         }
         events::flush(class, submit.hdr.syncpt_id, args.value, shared.len() as u32);
+        state.last = Some((submit.hdr.syncpt_id, args.value));
         set_max(submit.hdr.syncpt_id, args.value);
         // TEMPORARY: NVHOOK_SYNC_SUBMIT=1 finishes every job before returning,
         // to tell sync problems from wrong rendering

@@ -10,9 +10,14 @@
 //!   has one channel per engine, whose jobs don't interleave;
 //! - every address register write must be relocated: the blobs' relocations
 //!   are kept, made-up pin addresses become relocations to their handle and
-//!   address 0 (state resets) one to a scratch buffer.
+//!   address 0 (state resets) one to a scratch buffer;
+//! - the 3D blob renders into the base level of a mipmapped texture at its
+//!   tight pitch, which the sampler doesn't use, see [`MipPitch`].
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Weak},
+};
 
 use rustix::io::Errno;
 
@@ -31,6 +36,20 @@ const HOST1X_WAIT_SYNCPT: u32 = 0x08;
 const HOST1X_WAIT_SYNCPT_BASE: u32 = 0x09;
 const HOST1X_INCR_SYNCPT_BASE: u32 = 0x0b;
 const HOST1X_LOAD_SYNCPT_BASE: u32 = 0x0c;
+
+/// gr3d's render targets' addresses and parameters, with the pitch in bytes
+/// at bit 8, one register each of 16
+const GR3D_RT_ADDR: u32 = 0xe00;
+const GR3D_RT_PARAMS: u32 = 0xe10;
+const GR3D_RT_PITCH_SHIFT: u32 = 8;
+const GR3D_RT_PITCH_MASK: u32 = 0xffff;
+/// gr3d's texture units' addresses, one register each of 16, and
+/// descriptors, two each: the second has the size, as is or, when bit 7 is
+/// clear, as log2 for mipmaps, the height's at bit 24
+const GR3D_TEX_ADDR: u32 = 0x710;
+const GR3D_TEX_DESC: u32 = 0x720;
+const GR3D_TEX_NPOT: u32 = 1 << 7;
+const GR3D_TEX_LOG2_HEIGHT_SHIFT: u32 = 24;
 
 /// The address registers of a class, as Tegra DRM's gr2d.c and gr3d.c know.
 fn is_addr_reg(class: u32, reg: u32) -> bool {
@@ -82,11 +101,22 @@ pub enum Cmd {
     },
 }
 
+/// The base level of a mipmapped texture rendered at its tight pitch
+/// before, to lay out again before the job runs, see [`MipPitch`].
+pub struct Repitch {
+    pub handle: Arc<Handle>,
+    pub offset: u32,
+    pub from: u32,
+    pub to: u32,
+    pub rows: u32,
+}
+
 #[derive(Default)]
 pub struct Job {
     pub words: Vec<u32>,
     pub cmds: Vec<Cmd>,
     pub relocs: Vec<Reloc>,
+    pub repitch: Vec<Repitch>,
 }
 
 /// The blobs' relocations of a gather by word: target, offset and shift.
@@ -107,13 +137,15 @@ pub struct Translator {
 }
 
 impl Translator {
-    pub fn translate(&self, gathers: &[Gather]) -> Result<Job, Errno> {
+    /// Of a channel, whose engine has what its jobs wrote in mip.
+    pub fn translate(&self, gathers: &[Gather], mip: &mut MipPitch) -> Result<Job, Errno> {
         let mut t = State {
             job: Job::default(),
             class: self.class,
             start: 0,
             base: Base::Relative(0),
             tr: self,
+            mip,
         };
         for g in gathers {
             t.gather(g)?;
@@ -147,6 +179,129 @@ struct State<'a> {
     start: usize,
     base: Base,
     tr: &'a Translator,
+    mip: &'a mut MipPitch,
+}
+
+/// Mipmapped textures are laid out with every level a power of two wide
+/// (GL_NV_texture_npot_2D_mipmap), as the sampler finds them from their
+/// size's log2. When their base level is a render target, the 3D blob still
+/// gives it its tight pitch: a Qt Quick layer with mipmaps, of a width not a
+/// power of two, comes out sheared once its mipmaps exist. The blob's
+/// mipmap generation samples the base level as mipmapped, so the handle
+/// remembers where that was, and render targets there get their pitch
+/// rounded up. A channel's registers outlive its jobs, so this keeps what
+/// the blob and the engine have in its render targets' registers, and
+/// writes them where they part, after an address write of a job.
+///
+/// The first draws into a new mip chain, before the blob sampled it, are at
+/// the tight pitch: a texture sampled as mipmapped for the first time after
+/// being rendered so is laid out again, once the engine is done with it.
+#[derive(Default)]
+pub struct MipPitch {
+    /// Of each render target: its address, what the blob wrote to its
+    /// parameters and what the engine has.
+    rt_addr: [Option<(Weak<Handle>, u32)>; 16],
+    rt_blob: [u32; 16],
+    rt_engine: [u32; 16],
+    /// Of each texture unit: its size.
+    tex_size: [u32; 16],
+    /// Parameters to write after the opcode.
+    pending: Vec<(u32, u32)>,
+}
+
+impl MipPitch {
+    /// What the engine should have in a render target's parameters.
+    fn params(&self, n: usize) -> u32 {
+        let blob = self.rt_blob[n];
+        let pitch = (blob >> GR3D_RT_PITCH_SHIFT) & GR3D_RT_PITCH_MASK;
+        let Some((h, offset)) = &self.rt_addr[n] else {
+            return blob;
+        };
+        let Some(h) = h.upgrade() else {
+            return blob;
+        };
+        if !h.is_mipmapped(*offset) {
+            return blob;
+        }
+        let fixed = pitch.next_power_of_two();
+        if pitch == 0 || fixed == pitch || fixed > GR3D_RT_PITCH_MASK {
+            return blob;
+        }
+        events::mip_pitch(h.id(), *offset, pitch, fixed);
+        blob & !(GR3D_RT_PITCH_MASK << GR3D_RT_PITCH_SHIFT) | fixed << GR3D_RT_PITCH_SHIFT
+    }
+
+    /// A gr3d register write, by an immediate or of a word, and of what
+    /// address if it's one. Returns the data to write instead.
+    fn write(
+        &mut self,
+        job: &mut Job,
+        reg: u32,
+        data: u32,
+        imm: bool,
+        addr: Option<(&Arc<Handle>, u32)>,
+    ) -> u32 {
+        let n = (reg & 0xf) as usize;
+        match reg {
+            _ if (GR3D_RT_PARAMS..GR3D_RT_PARAMS + 16).contains(&reg) => {
+                self.rt_blob[n] = data;
+                let params = self.params(n);
+                if imm && params != data {
+                    // an immediate has no room for the pitch
+                    self.rt_engine[n] = data;
+                    self.pending.push((reg, params));
+                    return data;
+                }
+                self.rt_engine[n] = params;
+                return params;
+            }
+            _ if (GR3D_RT_ADDR..GR3D_RT_ADDR + 16).contains(&reg) => {
+                self.rt_addr[n] = addr.map(|(h, offset)| (Arc::downgrade(h), offset));
+                // the blob writes the parameters first
+                if let Some((h, offset)) = addr {
+                    let pitch = (self.rt_blob[n] >> GR3D_RT_PITCH_SHIFT) & GR3D_RT_PITCH_MASK;
+                    h.rendered(offset, pitch);
+                }
+                let params = self.params(n);
+                if params != self.rt_engine[n] {
+                    self.pending.push((GR3D_RT_PARAMS + n as u32, params));
+                }
+            }
+            _ if (GR3D_TEX_DESC..GR3D_TEX_DESC + 32).contains(&reg) && reg % 2 == 1 => {
+                self.tex_size[((reg - GR3D_TEX_DESC) / 2) as usize] = data;
+            }
+            _ if (GR3D_TEX_ADDR..GR3D_TEX_ADDR + 16).contains(&reg) => {
+                let size = self.tex_size[n];
+                if let Some((h, offset)) = addr
+                    && size != 0
+                    && size & GR3D_TEX_NPOT == 0
+                    && let Some(from) = h.mark_mipmapped(offset)
+                {
+                    let to = from.next_power_of_two();
+                    let rows = 1 << (size >> GR3D_TEX_LOG2_HEIGHT_SHIFT & 0xf);
+                    events::mip_repitch(h.id(), offset, from, to, rows);
+                    job.repitch.push(Repitch {
+                        handle: h.clone(),
+                        offset,
+                        from,
+                        to,
+                        rows,
+                    });
+                }
+            }
+            _ => {}
+        }
+        data
+    }
+
+    /// Writes the pending parameters, once the opcode is done.
+    fn flush(&mut self, words: &mut Vec<u32>) {
+        for (reg, params) in self.pending.drain(..) {
+            // INCR of one
+            words.extend([0x1000_0001 | reg << 16, params]);
+            self.rt_engine[(reg & 0xf) as usize] = params;
+        }
+    }
 }
 
 impl State<'_> {
@@ -199,6 +354,11 @@ impl State<'_> {
                         return Err(Errno::INVAL);
                     } else {
                         self.job.words.push(word);
+                        if self.class == CLASS_GR3D {
+                            self.mip
+                                .write(&mut self.job, reg, word & 0xffff, true, None);
+                            self.mip.flush(&mut self.job.words);
+                        }
                     }
                     continue;
                 }
@@ -222,6 +382,7 @@ impl State<'_> {
                 for (k, (&r, &data)) in regs.iter().zip(&w[i..]).enumerate() {
                     self.data(r, data, g.relocs.get(&(i + k)))?;
                 }
+                self.mip.flush(&mut self.job.words);
             }
             i += regs.len();
         }
@@ -270,8 +431,17 @@ impl State<'_> {
                 }
             },
         };
-        self.job.relocs.extend(reloc);
+        let data = if self.class == CLASS_GR3D {
+            let addr = reloc.as_ref().and_then(|r| match &r.target {
+                Target::Handle(h) => Some((h, r.offset)),
+                Target::Scratch => None,
+            });
+            self.mip.write(&mut self.job, reg, data, false, addr)
+        } else {
+            data
+        };
         self.job.words.push(data);
+        self.job.relocs.extend(reloc);
         Ok(())
     }
 
@@ -337,10 +507,13 @@ mod tests {
             base: 1,
         };
         let job = tr
-            .translate(&[Gather {
-                words: &words,
-                relocs: &BTreeMap::new(),
-            }])
+            .translate(
+                &[Gather {
+                    words: &words,
+                    relocs: &BTreeMap::new(),
+                }],
+                &mut MipPitch::default(),
+            )
             .unwrap();
         assert_eq!(
             job.words,
@@ -386,10 +559,13 @@ mod tests {
             base: 1,
         };
         let job = tr
-            .translate(&[Gather {
-                words: &words,
-                relocs: &BTreeMap::new(),
-            }])
+            .translate(
+                &[Gather {
+                    words: &words,
+                    relocs: &BTreeMap::new(),
+                }],
+                &mut MipPitch::default(),
+            )
             .unwrap();
         assert_eq!(job.words, [0x1800]);
         assert!(matches!(
@@ -413,10 +589,13 @@ mod tests {
             base: 1,
         };
         assert!(
-            tr.translate(&[Gather {
-                words: &words,
-                relocs: &BTreeMap::new()
-            }])
+            tr.translate(
+                &[Gather {
+                    words: &words,
+                    relocs: &BTreeMap::new()
+                }],
+                &mut MipPitch::default()
+            )
             .is_err()
         );
     }
