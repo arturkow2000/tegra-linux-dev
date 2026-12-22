@@ -110,9 +110,10 @@ egl-deploy host="":
     let root = $env.TEGRA_HOST? | default $"root@($host | split row "@" | last)"
     let rsh = "{{ ssh }}"
     let libs = [ (pwd) external l4t-drivers usr lib ] | path join
-    # debug build: release ones log nothing
-    cargo build -p nvhook --target tegra20-unknown-linux-gnueabihf.json -Zbuild-std=std,panic_abort -Zjson-target-spec
-    let nvhook = [ (pwd) target tegra20-unknown-linux-gnueabihf debug libnvhook.so ] | path join
+    # release build: it translates every command stream, the debug one ten
+    # times slower; its trace events work the same
+    cargo build -p nvhook --release --target tegra20-unknown-linux-gnueabihf.json -Zbuild-std=std,panic_abort -Zjson-target-spec
+    let nvhook = [ (pwd) target tegra20-unknown-linux-gnueabihf release libnvhook.so ] | path join
     # wl-dmabuf, wl-egl and libnvwsi link against the device's own
     # libwayland-client and -egl; before configuring, or CMake links them as
     # -l, which finds no unversioned names in the sysroot
