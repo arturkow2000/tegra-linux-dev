@@ -1,7 +1,7 @@
 #!/usr/bin/env nu
 # Deploy the kernel built in external/linux to the device as a test kernel.
 #
-# The device boots with systemd-boot from the ESP (/boot/efi), which also reads
+# The device boots with systemd-boot from the ESP (/efi), which also reads
 # the entries ostree writes to the XBOOTLDR partition (/boot). This script never
 # touches the ostree entries. Instead it adds a separate entry on the ESP that
 # boots the new kernel with the same command line (and ostree deployment) as the
@@ -29,7 +29,10 @@ const repo_dir = path self | path dirname | path dirname
 # built with the `path` commands, so that the script also works on hosts with a
 # different path separator.
 const entry_prefix = "tegra-test"
-const esp = "/boot/efi"
+const esp = "/efi"
+# The device's key for root, gitignored; ssh's own keys are used without it.
+const ssh_key = path self | path dirname | path join maia_ed25519
+const default_host = "root@192.168.0.162"
 const loader_conf = $"($esp)/loader/loader.conf"
 const make_args = [ARCH=arm LLVM=1 HOSTCC=x86_64-unknown-linux-gnu-clang]
 
@@ -59,6 +62,7 @@ def ssh-opts [host: string]: nothing -> list<string> {
         -o ControlPersist=2m
         -o StrictHostKeyChecking=no
         -o BatchMode=yes
+        ...(if ($ssh_key | path exists) { [-o IdentitiesOnly=yes -i $ssh_key] } else { [] })
     ]
 }
 
@@ -466,7 +470,7 @@ def reboot-device [ctx: record] {
 # Deploy the kernel built in external/linux to the device as the default boot
 # entry, keeping the ostree entries.
 def main [
-    --host: string     # Device to deploy to (default: $TEGRA_HOST or root@192.168.0.163)
+    --host: string     # Device to deploy to (default: $TEGRA_HOST or root@192.168.0.162)
     --src: string      # Kernel source tree (default: $KERNEL_SRC or external/linux)
     --out: string      # Kernel build directory (default: $KERNEL_OUT or SRC/build)
     --append: string   # Extra kernel command line arguments
@@ -483,7 +487,7 @@ def main [
     let src = $src | default ($env.KERNEL_SRC? | default ($repo_dir | path join external linux))
     let ctx = {
         entry: (if $slot == null { $entry_prefix } else { $"($entry_prefix)-($slot)" })
-        host: ($host | default ($env.TEGRA_HOST? | default root@192.168.0.163))
+        host: ($host | default ($env.TEGRA_HOST? | default $default_host))
         src: $src
         out: ($out | default ($env.KERNEL_OUT? | default ($src | path join build)))
         append: $append

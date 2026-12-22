@@ -1,6 +1,14 @@
 set unstable
 set lists
 
+# The device, root's and the unprivileged test user's logins, and the key for
+# both (gitignored)
+device := env("TEGRA_DEVICE", "192.168.0.162")
+root_host := env("TEGRA_HOST", "root@" + device)
+test_host := env("TEGRA_TEST_HOST", "maia@" + device)
+ssh_opts := "-o IdentitiesOnly=yes -i " + justfile_directory() / "scripts/maia_ed25519"
+ssh := "ssh " + ssh_opts
+
 kernel_common_flags := [
     "HOSTCC=x86_64-unknown-linux-gnu-clang",
     "ARCH=arm",
@@ -54,19 +62,26 @@ nvhost-build debug="false":
     let build_dir = [ (pwd) external linux (if {{ debug }} { "build-debug" } else { "build" }) ] | path join
     make -C external/linux $"O=($build_dir)" -j (sys cpu | length) {{ kernel_common_flags }} $"M=(pwd)/nvhost-compat" modules
 
+# Arguments go to scripts/deploy-kernel.nu, e.g. --reboot, see its --help.
+#
+# Deploy the kernel built in external/linux to the device as its default test kernel
+[positional-arguments]
+kernel-deploy *args:
+    nu scripts/deploy-kernel.nu "$@"
+
 # Copy nvhost-compat to the device and (re)load it
-[arg("host", long, help="Device to load onto (default: $TEGRA_HOST or root@192.168.0.163)")]
+[arg("host", long, help="Device to load onto (default: $TEGRA_HOST or root@192.168.0.162)")]
 nvhost-load host="":
     #!/usr/bin/env nu
-    let host = if "{{ host }}" != "" { "{{ host }}" } else { $env.TEGRA_HOST? | default root@192.168.0.163 }
-    scp nvhost-compat/nvhost_compat.ko $"($host):/tmp/"
-    ssh $host "rmmod nvhost_compat 2>/dev/null; insmod /tmp/nvhost_compat.ko && dmesg | tail -n 5"
+    let host = if "{{ host }}" != "" { "{{ host }}" } else { "{{ root_host }}" }
+    scp {{ ssh_opts }} nvhost-compat/nvhost_compat.ko $"($host):/tmp/"
+    {{ ssh }} $host "rmmod nvhost_compat 2>/dev/null; insmod /tmp/nvhost_compat.ko && dmesg | tail -n 5"
 
 # Build the nvhost-compat ABI tests (static, nolibc) and run them on the device
-[arg("host", long, help="Device to run on (default: $TEGRA_HOST or root@192.168.0.163)")]
+[arg("host", long, help="Device to run on (default: $TEGRA_HOST or root@192.168.0.162)")]
 nvhost-test host="":
     #!/usr/bin/env nu
-    let host = if "{{ host }}" != "" { "{{ host }}" } else { $env.TEGRA_HOST? | default root@192.168.0.163 }
+    let host = if "{{ host }}" != "" { "{{ host }}" } else { "{{ root_host }}" }
     # nolibc needs the kernel's uapi headers, built in their own directory so
     # that this can run alongside a kernel build; Tegra 2 has no NEON;
     # -fno-builtin: no printf() to puts() rewrite, nolibc has no puts()
@@ -76,24 +91,32 @@ nvhost-test host="":
             -I external/linux/tools/include/nolibc -I external/linux/build-headers/usr/include -include nolibc.h
             $"nvhost-compat/test/($t).c" -o $"nvhost-compat/test/($t)")
     }
-    scp nvhost-compat/test/nvmap_test nvhost-compat/test/dmabuf_test $"($host):/tmp/"
-    let card = ssh $host "ls /dev/dri/card* | head -n 1" | str trim
-    ssh $host $"/tmp/nvmap_test && /tmp/dmabuf_test ($card)"
+    scp {{ ssh_opts }} nvhost-compat/test/nvmap_test nvhost-compat/test/dmabuf_test $"($host):/tmp/"
+    let card = {{ ssh }} $host "ls /dev/dri/card* | head -n 1" | str trim
+    {{ ssh }} $host $"/tmp/nvmap_test && /tmp/dmabuf_test ($card)"
 
-# The blobs go to ~/l4t/lib on the device, never a system location, with the
-# EGL proxy in ~/l4t/egl and the headless libnvwsi.so in ~/l4t/wsi in front of
-# them, and its GBM backend for Mesa's libgbm in ~/l4t/gbm.
+# The system's L4T stack is in /usr/lib/l4t, used when it's chosen at boot
+# (tambora.graphics=l4t, the default): ld.so.conf puts egl, wsi and lib (the
+# blobs) in front of the system libraries, /usr/lib/gbm/tegra_gbm.so links to
+# gbm. This replaces the EGL proxy, nvhook, libnvwsi and the GBM backend there
+# with the ones built here, as root: /usr has to be writable (`ostree admin
+# unlock --hotfix`). The test programs go to ~/l4t of the unprivileged user.
 #
-# Build egl-headless and deploy it with the L4T blobs to the device's unprivileged user
-[arg("host", long, help="Device and user to deploy to (default: $TEGRA_TEST_HOST or maia@192.168.0.163)")]
+# Build egl-headless and nvhook, install them in the device's L4T stack
+[arg("host", long, help="Device and user for the test programs (default: $TEGRA_TEST_HOST or maia@192.168.0.162)")]
 egl-deploy host="":
     #!/usr/bin/env nu
-    let host = if "{{ host }}" != "" { "{{ host }}" } else { $env.TEGRA_TEST_HOST? | default maia@192.168.0.163 }
-    let rsh = "ssh -o IdentitiesOnly=yes -i scripts/maia_ed25519"
+    let host = if "{{ host }}" != "" { "{{ host }}" } else { "{{ test_host }}" }
+    let root = $env.TEGRA_HOST? | default $"root@($host | split row "@" | last)"
+    let rsh = "{{ ssh }}"
     let libs = [ (pwd) external l4t-drivers usr lib ] | path join
     # debug build: release ones log nothing
     cargo build -p nvhook --target tegra20-unknown-linux-gnueabihf.json -Zbuild-std=std,panic_abort -Zjson-target-spec
     let nvhook = [ (pwd) target tegra20-unknown-linux-gnueabihf debug libnvhook.so ] | path join
+    # wl-dmabuf, wl-egl and libnvwsi link against the device's own
+    # libwayland-client and -egl; before configuring, or CMake links them as
+    # -l, which finds no unversioned names in the sysroot
+    rsync -aL --mkpath -e $rsh $"($root):/usr/lib/libwayland-client.so.0" $"($root):/usr/lib/libwayland-egl.so.1" egl-headless/build/sysroot/
     if not ("egl-headless/build/build.ninja" | path exists) {
         (cmake -S egl-headless -B egl-headless/build -G Ninja
             -DCMAKE_TOOLCHAIN_FILE=tegra.cmake
@@ -102,38 +125,36 @@ egl-deploy host="":
     } else {
         cmake egl-headless/build $"-DNVHOOK_LIBRARY=($nvhook)"
     }
-    # wl-dmabuf links against the device's own libwayland-client
-    rsync -aL --mkpath -e $rsh $"($host):/usr/lib/libwayland-client.so.0" $"($host):/usr/lib/libwayland-egl.so.1" egl-headless/build/sysroot/
     cmake --build egl-headless/build
-    rsync -a --mkpath -e $rsh $"($libs)/" $"($host):l4t/lib/"
-    rsync -a -e $rsh egl-headless/build/egl-headless egl-headless/build/triangle egl-headless/build/window egl-headless/build/platform egl-headless/build/dmabuf $"($host):l4t/"
-    rsync -a --mkpath -e $rsh egl-headless/build/egl-proxy/libEGL.so.1 $nvhook $"($host):l4t/egl/"
-    rsync -a -e $rsh egl-headless/build/wl-dmabuf egl-headless/build/wl-egl egl-headless/nvgl $"($host):l4t/"
-    rsync -a --mkpath -e $rsh egl-headless/build/nvwsi-null/libnvwsi.so $"($host):l4t/wsi/"
-    rsync -a --mkpath -e $rsh egl-headless/build/gbm/tegra_gbm.so $"($host):l4t/gbm/"
+    # no -a: the files go to root, not to the local user's uid
+    let put = {|files: list<string>, dir: string| rsync -rlptv --chmod=go-w -e $rsh ...$files $"($root):/usr/lib/l4t/($dir)/" }
+    do $put [ egl-headless/build/egl-proxy/libEGL.so.1 $nvhook ] egl
+    do $put [ egl-headless/build/nvwsi-null/libnvwsi.so ] wsi
+    do $put [ egl-headless/build/gbm/tegra_gbm.so ] gbm
+    (rsync -a --mkpath -e $rsh egl-headless/build/egl-headless egl-headless/build/triangle egl-headless/build/window
+        egl-headless/build/platform egl-headless/build/dmabuf egl-headless/build/wl-dmabuf egl-headless/build/wl-egl $"($host):l4t/")
 
 # Build egl-headless and run it on the device as an unprivileged user with the L4T blobs
-[arg("host", long, help="Device and user to run as (default: $TEGRA_TEST_HOST or maia@192.168.0.163)")]
+[arg("host", long, help="Device and user to run as (default: $TEGRA_TEST_HOST or maia@192.168.0.162)")]
 [arg("strace", long, value="true", help="Run under strace, the trace is left in /tmp/egl.strace on the device")]
 [arg("app", long, help="Program to run: egl-headless (default), triangle, window, platform or dmabuf")]
 egl-test host="" strace="false" app="egl-headless": (egl-deploy host)
     #!/usr/bin/env nu
-    let host = if "{{ host }}" != "" { "{{ host }}" } else { $env.TEGRA_TEST_HOST? | default maia@192.168.0.163 }
+    let host = if "{{ host }}" != "" { "{{ host }}" } else { "{{ test_host }}" }
     let wrap = if {{ strace }} { "strace -f -o /tmp/egl.strace " } else { "" }
     # platform and dmabuf take the DRM card, the others no arguments
     let args = if "{{ app }}" in [ platform dmabuf ] {
-        ssh -o IdentitiesOnly=yes -i scripts/maia_ed25519 $host "ls /dev/dri/card* | head -n 1" | str trim
+        {{ ssh }} $host "ls /dev/dri/card* | head -n 1" | str trim
     } else { "" }
-    (ssh -o IdentitiesOnly=yes -i scripts/maia_ed25519 $host
-        $"cd ~/l4t && GBM_BACKENDS_PATH=$HOME/l4t/gbm GBM_BACKEND=tegra LD_LIBRARY_PATH=$HOME/l4t/egl:$HOME/l4t/wsi:$HOME/l4t/lib ($wrap)./{{ app }} ($args)")
+    {{ ssh }} $host $"cd ~/l4t && ($wrap)./{{ app }} ($args)"
 
 # Run the headless tests with the NVIDIA blobs on nvhook's emulated nvmap and nvhost, with no kernel module
-[arg("host", long, help="Device and user to run as (default: $TEGRA_TEST_HOST or maia@192.168.0.163)")]
+[arg("host", long, help="Device and user to run as (default: $TEGRA_TEST_HOST or maia@192.168.0.162)")]
 nvhook-test host="": (egl-deploy host)
     #!/usr/bin/env nu
-    let host = if "{{ host }}" != "" { "{{ host }}" } else { $env.TEGRA_TEST_HOST? | default maia@192.168.0.163 }
+    let host = if "{{ host }}" != "" { "{{ host }}" } else { "{{ test_host }}" }
     for app in [ egl-headless triangle window ] {
-        let out = ssh -o IdentitiesOnly=yes -i scripts/maia_ed25519 $host $"cd ~/l4t && LD_LIBRARY_PATH=$HOME/l4t/egl:$HOME/l4t/wsi:$HOME/l4t/lib ./($app) 2>&1" | complete
+        let out = {{ ssh }} $host $"cd ~/l4t && ./($app) 2>&1" | complete
         print $out.stdout
         if not ($out.stdout | str contains "PASS") {
             error make { msg: $"($app) failed" }
@@ -149,13 +170,13 @@ nvhook-test host="": (egl-deploy host)
 # scripts/run-in-seat-session.sh.
 #
 # Build external/kmscube and run it on the device in a session of its own, with the L4T blobs
-[arg("host", long, help="Device and user to run as (default: $TEGRA_TEST_HOST or maia@192.168.0.163)")]
+[arg("host", long, help="Device and user to run as (default: $TEGRA_TEST_HOST or maia@192.168.0.162)")]
 [arg("strace", long, value="true", help="Run under strace, the trace is left in /tmp/kmscube.strace on the device")]
 [arg("seconds", long, help="How long to let kmscube run (default: 10)")]
 kmscube host="" strace="false" seconds="10" *args: (egl-deploy host)
     #!/usr/bin/env nu
-    let host = if "{{ host }}" != "" { "{{ host }}" } else { $env.TEGRA_TEST_HOST? | default maia@192.168.0.163 }
-    let rsh = "ssh -o IdentitiesOnly=yes -i scripts/maia_ed25519"
+    let host = if "{{ host }}" != "" { "{{ host }}" } else { "{{ test_host }}" }
+    let rsh = "{{ ssh }}"
     let libs = [ (pwd) external l4t-drivers usr lib ] | path join
     let build = [ (pwd) external kmscube build-tegra ] | path join
     let sysroot = [ $build sysroot ] | path join
@@ -196,7 +217,7 @@ kmscube host="" strace="false" seconds="10" *args: (egl-deploy host)
     # this kmscube defaults to card0, use the device's card unless told otherwise
     let args = "{{ args }}"
     let args = if ($args =~ '(^|\s)(-D|--device)') { $args } else {
-        let card = ssh $root "ls /dev/dri/card* | head -n 1" | str trim
+        let card = {{ ssh }} $root "ls /dev/dri/card* | head -n 1" | str trim
         $"-D ($card) ($args)"
     }
     # NVWSI_DEBUG and NVWSI_DUMP are passed on, see egl-headless/nvwsi-null
@@ -204,46 +225,43 @@ kmscube host="" strace="false" seconds="10" *args: (egl-deploy host)
     # kmscube quits ("user interrupted!") once stdin is readable, which a pipe
     # from sleep makes it after the given time; timeout in case it hangs
     let limit = {{ seconds }} + 10
-    let cmd = $"cd l4t && sleep {{ seconds }} | ($wsi_env)GBM_BACKENDS_PATH=$HOME/l4t/gbm GBM_BACKEND=tegra LD_LIBRARY_PATH=$HOME/l4t/egl:$HOME/l4t/wsi:$HOME/l4t/lib timeout ($limit) ($wrap)./kmscube ($args)"
-    open --raw scripts/run-in-seat-session.sh | ssh $root $"sh -s -- ($user) sh -c '($cmd)'"
+    let cmd = $"cd l4t && sleep {{ seconds }} | ($wsi_env)timeout ($limit) ($wrap)./kmscube ($args)"
+    open --raw scripts/run-in-seat-session.sh | {{ ssh }} $root $"sh -s -- ($user) sh -c '($cmd)'"
 
 # A bare labwc (empty config dir, so no autostart or Tambora session setup)
-# with a single client, foot by default, run in ~/l4t without the blob's
-# environment; closing it ends the session. E.g. --client "./wl-dmabuf --nvmap"
-# tests the dma-buf import, --client "./nvgl ./wl-egl" GL clients (nvgl sets
-# up the blob's environment). It runs in a logind
-# session of its own like kmscube, the main session gets the seat back after.
+# with a single client, foot by default, run in ~/l4t; closing it ends the
+# session. E.g. --client "./wl-dmabuf --nvmap" tests the dma-buf import,
+# --client ./wl-egl a GL client. It runs in a logind session of its own like
+# kmscube, the main session gets the seat back after.
 # --debug enables labwc's full logging, NVEGL_DEBUG, NVWSI_DEBUG,
 # NVHOOK_SYNC_SUBMIT and NVHOOK_DISABLE (run on nvhost-compat) are passed
 # on if set.
 #
 # Run labwc with the wlroots GLES2 renderer on the L4T blobs, in a session of its own
-[arg("host", long, help="Device and user to run as (default: $TEGRA_TEST_HOST or maia@192.168.0.163)")]
+[arg("host", long, help="Device and user to run as (default: $TEGRA_TEST_HOST or maia@192.168.0.162)")]
 [arg("debug", long, value="true", help="Run labwc with full logging (-d)")]
 [arg("seconds", long, help="Stop labwc after this many seconds, 0 for no limit (default: 0); being stopped counts as success")]
 [arg("client", long, help="The client labwc runs, in ~/l4t (default: foot)")]
 labwc host="" debug="false" seconds="0" client="foot": (egl-deploy host)
     #!/usr/bin/env nu
-    let host = if "{{ host }}" != "" { "{{ host }}" } else { $env.TEGRA_TEST_HOST? | default maia@192.168.0.163 }
+    let host = if "{{ host }}" != "" { "{{ host }}" } else { "{{ test_host }}" }
     let user = $host | split row "@" | first
     let root = $env.TEGRA_HOST? | default $"root@($host | split row "@" | last)"
     let dbg_env = [ NVEGL_DEBUG NVWSI_DEBUG NVHOOK_SYNC_SUBMIT NVHOOK_DISABLE ] | where { |v| ($env | get -o $v) != null } | each { |v| $"($v)=($env | get $v) " } | str join
     let flags = if {{ debug }} { "-d" } else { "" }
     let limit = if {{ seconds }} > 0 { "timeout {{ seconds }} " } else { "" }
-    # the client gets the plain environment, without the blob
-    let foot = "env -u LD_LIBRARY_PATH -u GBM_BACKEND -u GBM_BACKENDS_PATH {{ client }}"
-    let cmd = $"cd l4t && mkdir -p labwc-empty && ($dbg_env)LIBSEAT_BACKEND=logind WLR_RENDERER=gles2 WLR_BACKENDS=drm,libinput XDG_SESSION_TYPE=wayland XDG_CURRENT_DESKTOP=labwc:wlroots GBM_BACKENDS_PATH=$HOME/l4t/gbm GBM_BACKEND=tegra LD_LIBRARY_PATH=$HOME/l4t/egl:$HOME/l4t/wsi:$HOME/l4t/lib ($limit)labwc ($flags) -C $HOME/l4t/labwc-empty -S \"($foot)\"; rc=$?; [ $rc = 124 ] && exit 0; exit $rc"
-    open --raw scripts/run-in-seat-session.sh | ssh $root $"sh -s -- ($user) sh -c '($cmd)'"
+    let cmd = $"cd l4t && mkdir -p labwc-empty && ($dbg_env)LIBSEAT_BACKEND=logind WLR_RENDERER=gles2 WLR_BACKENDS=drm,libinput XDG_SESSION_TYPE=wayland XDG_CURRENT_DESKTOP=labwc:wlroots ($limit)labwc ($flags) -C $HOME/l4t/labwc-empty -S \"{{ client }}\"; rc=$?; [ $rc = 124 ] && exit 0; exit $rc"
+    open --raw scripts/run-in-seat-session.sh | {{ ssh }} $root $"sh -s -- ($user) sh -c '($cmd)'"
 
 # Shows an nvmap buffer on the screen through dma-buf export and Tegra DRM, in a
 # logind session of its own like kmscube.
 #
 # Build the nvmap scanout test (static, nolibc) and run it on the device
-[arg("host", long, help="Device and user to run as (default: $TEGRA_TEST_HOST or maia@192.168.0.163)")]
+[arg("host", long, help="Device and user to run as (default: $TEGRA_TEST_HOST or maia@192.168.0.162)")]
 [arg("seconds", long, help="How long to show the buffer (default: 5)")]
 nvhost-scanout host="" seconds="5":
     #!/usr/bin/env nu
-    let host = if "{{ host }}" != "" { "{{ host }}" } else { $env.TEGRA_TEST_HOST? | default maia@192.168.0.163 }
+    let host = if "{{ host }}" != "" { "{{ host }}" } else { "{{ test_host }}" }
     let user = $host | split row "@" | first
     let root = $env.TEGRA_HOST? | default $"root@($host | split row "@" | last)"
     make -s -C external/linux O=build-headers {{ kernel_common_flags }} headers
@@ -252,9 +270,9 @@ nvhost-scanout host="" seconds="5":
     (clang --target=armv7a-linux-gnueabihf -mcpu=cortex-a9 -mfpu=vfpv3-d16 -Os -static -nostdlib -fno-stack-protector -fno-builtin -fuse-ld=lld -Wall
         -I external/linux/tools/include/nolibc -I external/linux/build-headers/usr/include -include nolibc.h
         nvhost-compat/test/scanout_test.c -o nvhost-compat/test/scanout_test)
-    rsync -a --mkpath -e "ssh -o IdentitiesOnly=yes -i scripts/maia_ed25519" nvhost-compat/test/scanout_test $"($host):l4t/"
-    let card = ssh $root "ls /dev/dri/card* | head -n 1" | str trim
-    open --raw scripts/run-in-seat-session.sh | ssh $root $"sh -s -- ($user) sh -c 'exec l4t/scanout_test ($card) {{ seconds }}'"
+    rsync -a --mkpath -e "{{ ssh }}" nvhost-compat/test/scanout_test $"($host):l4t/"
+    let card = {{ ssh }} $root "ls /dev/dri/card* | head -n 1" | str trim
+    open --raw scripts/run-in-seat-session.sh | {{ ssh }} $root $"sh -s -- ($user) sh -c 'exec l4t/scanout_test ($card) {{ seconds }}'"
 
 # List new patches on a lore list touching given paths (default: linux-tegra, drivers/soc/tegra/pmc.c)
 [positional-arguments]
