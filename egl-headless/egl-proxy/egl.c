@@ -25,6 +25,12 @@
  *    eglCreateImageKHR(EGL_NATIVE_PIXMAP_KHR) of a dma-buf pixmap, which the
  *    headless libnvwsi imports into nvmap (nvwsi_dmabuf.h).
  *  - eglGetProcAddress() gives the proxy's functions for what it exports.
+ *  - EGL_ANDROID_native_fence_sync and EGL_KHR_wait_sync, if nvhook has
+ *    explicit sync (crates/nvhook/src/explicit.rs): a native fence sync made
+ *    without an fd is the fence of the jobs the thread queued, after a
+ *    glFlush(), and waiting for one makes the thread's next jobs wait for it
+ *    on the GPU. Other syncs are the blob's EGL_KHR_fence_sync ones, which
+ *    eglWaitSyncKHR() waits for on the CPU.
  *  - eglSwapInterval(), which the blob doesn't pass to libnvwsi: the proxy
  *    keeps each surface's interval and tells the headless libnvwsi that of
  *    the surface being swapped (nvegl_swap_interval()). Qt's Wayland
@@ -37,14 +43,21 @@
 #define _GNU_SOURCE
 
 #include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
 
 void nvhook_install(void);
+int nvhook_explicit_sync(void);
+int nvhook_thread_fence(void);
+int nvhook_thread_wait(int fd);
 #include <libgen.h>
 #include <limits.h>
+#include <poll.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
@@ -68,6 +81,10 @@ static const char display_extensions[] =
 	" EGL_KHR_no_config_context"
 	" EGL_EXT_image_dma_buf_import"
 	" EGL_EXT_image_dma_buf_import_modifiers";
+/* and these with explicit sync */
+static const char sync_extensions[] =
+	" EGL_KHR_wait_sync"
+	" EGL_ANDROID_native_fence_sync";
 
 #define DRM_FORMAT_MOD_LINEAR	0ull
 #define DRM_FORMAT_MOD_INVALID	0x00ffffffffffffffull
@@ -371,8 +388,10 @@ EXPORT const char *eglQueryString(EGLDisplay dpy, EGLint name)
 	for (i = 0; i < sizeof(cache) / sizeof(cache[0]); i++) {
 		if (cache[i].dpy == dpy || !cache[i].exts) {
 			if (!cache[i].exts &&
-			    asprintf(&cache[i].exts, "%s%s", exts,
-				     display_extensions) < 0)
+			    asprintf(&cache[i].exts, "%s%s%s", exts,
+				     display_extensions,
+				     nvhook_explicit_sync() > 0 ?
+				     sync_extensions : "") < 0)
 				cache[i].exts = NULL;
 			cache[i].dpy = dpy;
 			exts = cache[i].exts ? cache[i].exts : exts;
@@ -789,6 +808,206 @@ EXPORT EGLBoolean eglQueryDmaBufModifiersEXT(EGLDisplay dpy, EGLint format,
 			external_only[0] = EGL_FALSE;
 	}
 	return EGL_TRUE;
+}
+
+/*
+ * EGL_ANDROID_native_fence_sync: the proxy's syncs hold a sync_file. They're
+ * told from the blob's by their address in this list. Under lock.
+ */
+struct native_sync {
+	int fd;
+	struct native_sync *next;
+};
+
+static struct native_sync *native_syncs;
+
+static struct native_sync *find_native(EGLSyncKHR sync)
+{
+	struct native_sync *n;
+
+	pthread_mutex_lock(&lock);
+	for (n = native_syncs; n && (EGLSyncKHR)n != sync; n = n->next)
+		;
+	pthread_mutex_unlock(&lock);
+	return n;
+}
+
+/* The blob's sync functions, of its EGL_KHR_fence_sync. */
+#define REAL_PROC(name) ({						\
+	static __typeof__(&name) fn;					\
+									\
+	if (!fn)							\
+		fn = (__typeof__(&name))real_proc(#name);		\
+	fn;								\
+})
+
+static void gl_flush(void)
+{
+	static void (*fn)(void);
+
+	if (!fn)
+		fn = (void (*)(void))dlsym(RTLD_DEFAULT, "glFlush");
+	if (fn)
+		fn();
+}
+
+/* Waits for a sync_file, -1 forever. 1 when signalled, 0 timed out. */
+static int poll_fence(int fd, int timeout_ms)
+{
+	struct pollfd pfd = { .fd = fd, .events = POLLIN };
+	int ret;
+
+	do
+		ret = poll(&pfd, 1, timeout_ms);
+	while (ret < 0 && errno == EINTR);
+	return ret > 0;
+}
+
+EXPORT EGLSyncKHR eglCreateSyncKHR(EGLDisplay dpy, EGLenum type,
+				   const EGLint *attribs)
+{
+	struct native_sync *n;
+	int fd = EGL_NO_NATIVE_FENCE_FD_ANDROID;
+
+	if (type != EGL_SYNC_NATIVE_FENCE_ANDROID) {
+		proxy_error = EGL_SUCCESS;
+		return REAL_PROC(eglCreateSyncKHR)(dpy, type, attribs);
+	}
+	for (; attribs && *attribs != EGL_NONE; attribs += 2) {
+		if (attribs[0] != EGL_SYNC_NATIVE_FENCE_FD_ANDROID) {
+			proxy_error = EGL_BAD_ATTRIBUTE;
+			return EGL_NO_SYNC_KHR;
+		}
+		fd = attribs[1];
+	}
+	if (nvhook_explicit_sync() <= 0) {
+		proxy_error = EGL_BAD_ATTRIBUTE;
+		return EGL_NO_SYNC_KHR;
+	}
+
+	n = calloc(1, sizeof(*n));
+	if (!n) {
+		proxy_error = EGL_BAD_ALLOC;
+		return EGL_NO_SYNC_KHR;
+	}
+	if (fd == EGL_NO_NATIVE_FENCE_FD_ANDROID) {
+		/* the commands so far, queued as jobs */
+		gl_flush();
+		fd = nvhook_thread_fence();
+		if (fd < 0) {
+			free(n);
+			proxy_error = EGL_BAD_ALLOC;
+			return EGL_NO_SYNC_KHR;
+		}
+	}
+	/* the sync owns an fd it's given */
+	n->fd = fd;
+	pthread_mutex_lock(&lock);
+	n->next = native_syncs;
+	native_syncs = n;
+	pthread_mutex_unlock(&lock);
+	TRACE("() fd %d", fd);
+	proxy_error = EGL_SUCCESS;
+	return (EGLSyncKHR)n;
+}
+
+EXPORT EGLBoolean eglDestroySyncKHR(EGLDisplay dpy, EGLSyncKHR sync)
+{
+	struct native_sync **i, *n = NULL;
+
+	pthread_mutex_lock(&lock);
+	for (i = &native_syncs; *i; i = &(*i)->next) {
+		if ((EGLSyncKHR)*i == sync) {
+			n = *i;
+			*i = n->next;
+			break;
+		}
+	}
+	pthread_mutex_unlock(&lock);
+	if (!n) {
+		proxy_error = EGL_SUCCESS;
+		return REAL_PROC(eglDestroySyncKHR)(dpy, sync);
+	}
+	close(n->fd);
+	free(n);
+	proxy_error = EGL_SUCCESS;
+	return EGL_TRUE;
+}
+
+EXPORT EGLint eglClientWaitSyncKHR(EGLDisplay dpy, EGLSyncKHR sync,
+				   EGLint flags, EGLTimeKHR timeout)
+{
+	struct native_sync *n = find_native(sync);
+	int ms;
+
+	proxy_error = EGL_SUCCESS;
+	if (!n)
+		return REAL_PROC(eglClientWaitSyncKHR)(dpy, sync, flags, timeout);
+	if (flags & EGL_SYNC_FLUSH_COMMANDS_BIT_KHR)
+		gl_flush();
+	if (timeout == EGL_FOREVER_KHR || timeout / 1000000 > INT_MAX)
+		ms = -1;
+	else
+		ms = (timeout + 999999) / 1000000;
+	return poll_fence(n->fd, ms) ? EGL_CONDITION_SATISFIED_KHR :
+				       EGL_TIMEOUT_EXPIRED_KHR;
+}
+
+EXPORT EGLBoolean eglGetSyncAttribKHR(EGLDisplay dpy, EGLSyncKHR sync,
+				      EGLint attribute, EGLint *value)
+{
+	struct native_sync *n = find_native(sync);
+
+	proxy_error = EGL_SUCCESS;
+	if (!n)
+		return REAL_PROC(eglGetSyncAttribKHR)(dpy, sync, attribute, value);
+	switch (attribute) {
+	case EGL_SYNC_TYPE_KHR:
+		*value = EGL_SYNC_NATIVE_FENCE_ANDROID;
+		return EGL_TRUE;
+	case EGL_SYNC_STATUS_KHR:
+		*value = poll_fence(n->fd, 0) ? EGL_SIGNALED_KHR :
+						EGL_UNSIGNALED_KHR;
+		return EGL_TRUE;
+	case EGL_SYNC_CONDITION_KHR:
+		*value = EGL_SYNC_NATIVE_FENCE_SIGNALED_ANDROID;
+		return EGL_TRUE;
+	}
+	return fail(EGL_BAD_ATTRIBUTE);
+}
+
+/* EGL_KHR_wait_sync, which the blob doesn't have */
+EXPORT EGLint eglWaitSyncKHR(EGLDisplay dpy, EGLSyncKHR sync, EGLint flags)
+{
+	struct native_sync *n = find_native(sync);
+
+	proxy_error = EGL_SUCCESS;
+	if (flags)
+		return fail(EGL_BAD_PARAMETER);
+	if (!n)
+		return REAL_PROC(eglClientWaitSyncKHR)(dpy, sync, 0,
+						       EGL_FOREVER_KHR) ==
+		       EGL_CONDITION_SATISFIED_KHR ? EGL_TRUE : EGL_FALSE;
+	if (nvhook_thread_wait(n->fd) < 0) {
+		/* shortcut: the GPU wait failed, wait here */
+		poll_fence(n->fd, -1);
+	}
+	return EGL_TRUE;
+}
+
+EXPORT EGLint eglDupNativeFenceFDANDROID(EGLDisplay dpy, EGLSyncKHR sync)
+{
+	struct native_sync *n = find_native(sync);
+	int fd;
+
+	(void)dpy;
+	if (!n) {
+		proxy_error = EGL_BAD_PARAMETER;
+		return EGL_NO_NATIVE_FENCE_FD_ANDROID;
+	}
+	fd = fcntl(n->fd, F_DUPFD_CLOEXEC, 0);
+	proxy_error = fd < 0 ? EGL_BAD_PARAMETER : EGL_SUCCESS;
+	return fd < 0 ? EGL_NO_NATIVE_FENCE_FD_ANDROID : fd;
 }
 
 /* The proxy's functions by name, the blob's for the rest. */
