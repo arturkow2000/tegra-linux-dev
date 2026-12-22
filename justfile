@@ -132,7 +132,7 @@ egl-deploy host="":
     do $put [ egl-headless/build/nvwsi-null/libnvwsi.so ] wsi
     do $put [ egl-headless/build/gbm/tegra_gbm.so ] gbm
     (rsync -a --mkpath -e $rsh egl-headless/build/egl-headless egl-headless/build/triangle egl-headless/build/window
-        egl-headless/build/platform egl-headless/build/dmabuf egl-headless/build/pitch egl-headless/build/wl-dmabuf egl-headless/build/wl-egl $"($host):l4t/")
+        egl-headless/build/platform egl-headless/build/dmabuf egl-headless/build/pitch egl-headless/build/fbo egl-headless/build/wl-dmabuf egl-headless/build/wl-egl $"($host):l4t/")
 
 # Build egl-headless and run it on the device as an unprivileged user with the L4T blobs
 [arg("host", long, help="Device and user to run as (default: $TEGRA_TEST_HOST or maia@192.168.0.162)")]
