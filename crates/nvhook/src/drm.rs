@@ -367,9 +367,9 @@ impl Tegra {
     }
 
     /// Queues a job incrementing `syncpt`, one of ours, by `increments`,
-    /// after the fence of `syncobj_in`, signalling `syncobj_out` and the
-    /// `signals` points when done, the latter only on channels with
-    /// [`abi::CHANNEL_CAP_SYNCOBJS`]. Returns the value it ends at.
+    /// after the fence of `syncobj_in`, signalling the `signals` points when
+    /// done, on channels with [`abi::CHANNEL_CAP_SYNCOBJS`]. Returns the
+    /// value it ends at.
     #[allow(clippy::too_many_arguments)]
     pub fn channel_submit(
         &self,
@@ -380,7 +380,6 @@ impl Tegra {
         cmds: &[abi::SubmitCmd],
         words: &[u32],
         syncobj_in: Option<&Syncobj>,
-        syncobj_out: Option<&Syncobj>,
         signals: &[abi::SubmitSyncobj],
     ) -> Result<u32, Errno> {
         let mut args = abi::ChannelSubmit {
@@ -392,7 +391,6 @@ impl Tegra {
             cmds_ptr: cmds.as_ptr() as u64,
             gather_data_ptr: words.as_ptr() as u64,
             syncobj_in: syncobj_in.map_or(0, Syncobj::handle),
-            syncobj_out: syncobj_out.map_or(0, Syncobj::handle),
             syncpt: abi::SubmitSyncpt {
                 id: syncpt,
                 increments,

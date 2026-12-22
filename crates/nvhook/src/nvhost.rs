@@ -25,7 +25,6 @@ use crate::{
     events, explicit::{self, Timeline}, hooks,
     nvmap::{self, Handle},
     stream::{Cmd, Gather, MipPitch, Relocs, Target, Translator},
-    sync,
 };
 
 mod abi {
@@ -418,10 +417,8 @@ pub struct Channel {
     /// What address 0 is relocated to, see [`crate::stream`], and its
     /// mapping. Made at the first use.
     scratch: OnceLock<(Gem, u32)>,
-    /// The fences of the shared buffers a job waits for, and its own, see
-    /// [`Self::flush`].
+    /// What a job waits for, see [`Self::wait_for`].
     sync_in: Syncobj,
-    sync_out: Syncobj,
     /// The jobs as points, for explicit sync, if the kernel has it.
     timeline: Option<Arc<Timeline>>,
     state: Mutex<State>,
@@ -444,9 +441,8 @@ impl Channel {
             Engine::Gr3d => None,
         };
         // from here on, drop cleans up
-        let owned =
-            || -> Result<_, Errno> { Ok((tegra.syncobj_create()?, tegra.syncobj_create()?)) };
-        let channel = |(sync_in, sync_out)| Self {
+        let owned = || tegra.syncobj_create();
+        let channel = |sync_in| Self {
             engine,
             tegra,
             context,
@@ -454,7 +450,6 @@ impl Channel {
             syncpt1,
             scratch: OnceLock::new(),
             sync_in,
-            sync_out,
             timeline: Timeline::new(tegra, syncpt, caps),
             state: Mutex::default(),
         };
@@ -640,39 +635,15 @@ impl Channel {
         Ok(m)
     }
 
-    /// The syncobj with the fences a job must wait for: the calling
-    /// thread's (see [`explicit`]), and those of the shared buffers, all
-    /// their users': the blobs don't say whether they write.
-    fn wait_for(&self, shared: &[&Arc<Handle>]) -> Result<Option<&Syncobj>, Errno> {
-        let mut fence = explicit::thread_waits()?;
-        for h in shared {
-            let dmabuf = h.memory().and_then(|m| m.dmabuf()).ok_or(Errno::INVAL)?;
-            let f = sync::export(dmabuf, sync::DMA_BUF_SYNC_WRITE)?;
-            fence = Some(match fence {
-                Some(prev) => sync::merge(prev.as_fd(), f.as_fd())?,
-                None => f,
-            });
-        }
-        let Some(fence) = fence else {
+    /// The syncobj with the fences a job must wait for, the calling
+    /// thread's (see [`explicit`]), or None. Sync is explicit: nothing waits
+    /// for the fences of shared buffers, or adds the job's to them.
+    fn wait_for(&self) -> Result<Option<&Syncobj>, Errno> {
+        let Some(fence) = explicit::thread_waits()? else {
             return Ok(None);
         };
         self.sync_in.import_sync_file(fence.as_fd())?;
         Ok(Some(&self.sync_in))
-    }
-
-    /// Fences the shared buffers with the job just queued, as written, so
-    /// that scanout and other drivers wait for it.
-    fn fence(&self, shared: &[&Arc<Handle>]) -> Result<(), Errno> {
-        if shared.is_empty() {
-            return Ok(());
-        }
-        let fence = self.sync_out.export_sync_file()?;
-        for h in shared {
-            if let Some(dmabuf) = h.memory().and_then(|m| m.dmabuf()) {
-                sync::import(dmabuf, fence.as_fd(), sync::DMA_BUF_SYNC_WRITE)?;
-            }
-        }
-        Ok(())
     }
 
     /// Queues the received submit as a Tegra DRM job, its streams translated
@@ -761,23 +732,11 @@ impl Channel {
                 }
             })
             .collect();
-        // implicit sync of the buffers shared with others
-        let mut shared: Vec<&Arc<Handle>> = job
-            .relocs
-            .iter()
-            .filter_map(|r| match &r.target {
-                Target::Handle(h) => h.memory()?.dmabuf().map(|_| h),
-                Target::Scratch => None,
-            })
-            .collect();
-        shared.sort_by_key(|h| h.id());
-        shared.dedup_by_key(|h| h.id());
-        let sync_in = self.wait_for(&shared).unwrap_or_else(|e| {
-            // shortcut: runs unsynchronized, like before implicit sync
+        let sync_in = self.wait_for().unwrap_or_else(|e| {
+            // shortcut: runs unsynchronized
             events::sync_in_error(class, -e.raw_os_error());
             None
         });
-        let sync_out = (!shared.is_empty()).then_some(&self.sync_out);
         // the timeline is of the channel's job syncpoint
         let signal = self
             .timeline
@@ -794,17 +753,13 @@ impl Channel {
                 &cmds,
                 &job.words,
                 sync_in,
-                sync_out,
                 signal.as_slice(),
             )
             .inspect_err(|e| events::flush_error(class, -e.raw_os_error()))?;
         if let (Some(tl), Some(signal)) = (&self.timeline, signal) {
             tl.queued(signal.point, args.value);
         }
-        if let Err(e) = self.fence(&shared) {
-            events::sync_out_error(class, -e.raw_os_error());
-        }
-        events::flush(class, submit.hdr.syncpt_id, args.value, shared.len() as u32);
+        events::flush(class, submit.hdr.syncpt_id, args.value);
         state.last = Some((submit.hdr.syncpt_id, args.value));
         set_max(submit.hdr.syncpt_id, args.value);
         // TEMPORARY: NVHOOK_SYNC_SUBMIT=1 finishes every job before returning,

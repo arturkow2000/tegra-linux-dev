@@ -1,26 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! Implicit sync of dma-bufs: their fences as sync_files, in and out
-//! (include/uapi/linux/dma-buf.h, sync_file.h). Tegra DRM jobs don't fence
-//! the buffers they use, so scanout and other drivers wouldn't wait for
-//! them; nvhook does it for the buffers it shares, see nvhost's flush.
+//! sync_files (include/uapi/linux/sync_file.h), for [`crate::explicit`].
 
 use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 
 use bytemuck::{Pod, Zeroable};
 use rustix::{
     io::Errno,
-    ioctl::{self, Opcode, Setter, Updater, opcode},
+    ioctl::{self, Opcode, Updater, opcode},
 };
-
-/// For a writer: every fence, readers' too.
-pub const DMA_BUF_SYNC_WRITE: u32 = 2;
-
-#[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable, Default)]
-struct DmaBufSyncFile {
-    flags: u32,
-    fd: i32,
-}
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -32,8 +19,6 @@ struct SyncMergeData {
     pad: u32,
 }
 
-const DMA_BUF_IOCTL_EXPORT_SYNC_FILE: Opcode = opcode::read_write::<DmaBufSyncFile>(b'b', 2);
-const DMA_BUF_IOCTL_IMPORT_SYNC_FILE: Opcode = opcode::write::<DmaBufSyncFile>(b'b', 3);
 const SYNC_IOC_MERGE: Opcode = opcode::read_write::<SyncMergeData>(b'>', 3);
 
 /// Takes over an fd the kernel just returned.
@@ -43,34 +28,6 @@ pub fn owned(fd: i32) -> Result<OwnedFd, Errno> {
     }
     // SAFETY: a new fd, which nothing else owns
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
-}
-
-/// The fences a user of the dma-buf, `flags` says how, must wait for.
-pub fn export(dmabuf: BorrowedFd<'_>, flags: u32) -> Result<OwnedFd, Errno> {
-    let mut args = DmaBufSyncFile { flags, fd: -1 };
-    // SAFETY: the ioctl takes and fills in this struct
-    unsafe {
-        ioctl::ioctl(
-            dmabuf,
-            Updater::<DMA_BUF_IOCTL_EXPORT_SYNC_FILE, _>::new(&mut args),
-        )
-    }?;
-    owned(args.fd)
-}
-
-/// Adds a fence to the dma-buf, for a user `flags` says how.
-pub fn import(dmabuf: BorrowedFd<'_>, fence: BorrowedFd<'_>, flags: u32) -> Result<(), Errno> {
-    let args = DmaBufSyncFile {
-        flags,
-        fd: fence.as_raw_fd(),
-    };
-    // SAFETY: the ioctl reads this struct
-    unsafe {
-        ioctl::ioctl(
-            dmabuf,
-            Setter::<DMA_BUF_IOCTL_IMPORT_SYNC_FILE, _>::new(args),
-        )
-    }
 }
 
 /// A sync_file signalled once both are.
@@ -95,8 +52,6 @@ mod tests {
     /// From the C headers.
     #[test]
     fn opcodes() {
-        assert_eq!(DMA_BUF_IOCTL_EXPORT_SYNC_FILE, 0xc0086202);
-        assert_eq!(DMA_BUF_IOCTL_IMPORT_SYNC_FILE, 0x40086203);
         assert_eq!(SYNC_IOC_MERGE, 0xc0303e03);
     }
 }

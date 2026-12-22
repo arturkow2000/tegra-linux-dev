@@ -16,7 +16,7 @@
 use std::{
     collections::BTreeMap,
     ffi::c_int,
-    os::fd::{AsFd, BorrowedFd, IntoRawFd, OwnedFd, RawFd},
+    os::fd::{BorrowedFd, IntoRawFd, RawFd},
     sync::{
         Arc, Mutex, OnceLock, Weak,
         atomic::{AtomicU32, Ordering},
@@ -154,16 +154,9 @@ pub struct Memory {
     align: u32,
     /// Our own mapping for NVMAP_IOC_READ and WRITE, made at the first use.
     cpu: OnceLock<Mapping>,
-    /// The dma-buf it's shared as, exported or imported, for implicit sync.
-    dmabuf: OnceLock<OwnedFd>,
 }
 
 impl Memory {
-    /// The dma-buf, if it's shared with others: scanout, compositors.
-    pub fn dmabuf(&self) -> Option<BorrowedFd<'_>> {
-        self.dmabuf.get().map(OwnedFd::as_fd)
-    }
-
     pub fn gem(&self) -> &Gem {
         &self.gem
     }
@@ -403,10 +396,6 @@ impl Nvmap {
         let h = self.get(op.handle).ok_or(Errno::PERM)?;
         let mem = h.memory().ok_or(Errno::INVAL)?;
         let fd = mem.gem.export()?;
-        // the same dma-buf for every export
-        if mem.dmabuf.get().is_none() {
-            let _ = mem.dmabuf.set(fd.try_clone().map_err(|_| Errno::MFILE)?);
-        }
         op.value = fd.into_raw_fd() as u32;
         Ok(0)
     }
@@ -434,7 +423,6 @@ impl Nvmap {
             heap: abi::HEAP_IOVMM,
             align: page_size() as u32,
             cpu: OnceLock::new(),
-            dmabuf: OnceLock::from(fd.try_clone_to_owned().map_err(|_| Errno::MFILE)?),
         };
         op.handle = self.new_handle(u32::try_from(size).map_err(|_| Errno::INVAL)?, Some(memory));
         Ok(0)
@@ -486,7 +474,6 @@ impl Nvmap {
                 heap,
                 align: op.align.max(page_size() as u32),
                 cpu: OnceLock::new(),
-                dmabuf: OnceLock::new(),
             })
         })?;
         Ok(0)

@@ -185,14 +185,11 @@ events! {
     mip_repitch(handle: u32, offset: u32, from: u32, to: u32, rows: u32);
     /// Laying out a mipmapped texture again failed.
     mip_repitch_error(handle: u32, error: s32);
-    /// A job queued, ending at fence, implicitly synced with that many
-    /// shared buffers.
-    flush(class: u32, syncpt: u32, fence: u32, shared: u32);
-    /// Getting the fences of a job's shared buffers failed, it doesn't wait
-    /// for them.
+    /// A job queued, ending at fence.
+    flush(class: u32, syncpt: u32, fence: u32);
+    /// Getting the fences a job waits for (see `explicit`) failed, it
+    /// doesn't wait for them.
     sync_in_error(class: u32, error: s32);
-    /// Fencing a job's shared buffers failed, their users don't wait for it.
-    sync_out_error(class: u32, error: s32);
 }
 
 pub fn init() {
@@ -220,7 +217,7 @@ mod tests {
         );
         assert_eq!(
             event::flush.def,
-            c"nvhook_flush u32 class; u32 syncpt; u32 fence; u32 shared"
+            c"nvhook_flush u32 class; u32 syncpt; u32 fence"
         );
     }
 }
