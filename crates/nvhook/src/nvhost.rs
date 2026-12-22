@@ -9,7 +9,7 @@
 use std::{
     collections::BTreeMap,
     ffi::c_int,
-    os::fd::{AsFd, OwnedFd},
+    os::fd::AsFd,
     sync::{Arc, Mutex, OnceLock, Weak},
 };
 
@@ -22,7 +22,7 @@ use rustix::{
 use crate::{
     device::{Device, arg, stub, unknown_ioctl},
     drm::{self, Gem, Syncobj, Tegra},
-    events, hooks,
+    events, explicit::{self, Timeline}, hooks,
     nvmap::{self, Handle},
     stream::{Cmd, Gather, MipPitch, Relocs, Target, Translator},
     sync,
@@ -422,13 +422,15 @@ pub struct Channel {
     /// [`Self::flush`].
     sync_in: Syncobj,
     sync_out: Syncobj,
+    /// The jobs as points, for explicit sync, if the kernel has it.
+    timeline: Option<Arc<Timeline>>,
     state: Mutex<State>,
 }
 
 impl Channel {
     pub fn open(engine: Engine) -> Result<Self, Errno> {
         let tegra = Tegra::get()?;
-        let context = tegra.channel_open(engine.class())?;
+        let (context, caps) = tegra.channel_open(engine.class())?;
         let cleanup = |e: Errno| {
             let _ = tegra.channel_close(context);
             e
@@ -453,6 +455,7 @@ impl Channel {
             scratch: OnceLock::new(),
             sync_in,
             sync_out,
+            timeline: Timeline::new(tegra, syncpt, caps),
             state: Mutex::default(),
         };
         let owned = match owned() {
@@ -637,10 +640,11 @@ impl Channel {
         Ok(m)
     }
 
-    /// The syncobj with the fences a job using the shared buffers must wait
-    /// for, all their users': the blobs don't say whether they write.
+    /// The syncobj with the fences a job must wait for: the calling
+    /// thread's (see [`explicit`]), and those of the shared buffers, all
+    /// their users': the blobs don't say whether they write.
     fn wait_for(&self, shared: &[&Arc<Handle>]) -> Result<Option<&Syncobj>, Errno> {
-        let mut fence: Option<OwnedFd> = None;
+        let mut fence = explicit::thread_waits()?;
         for h in shared {
             let dmabuf = h.memory().and_then(|m| m.dmabuf()).ok_or(Errno::INVAL)?;
             let f = sync::export(dmabuf, sync::DMA_BUF_SYNC_WRITE)?;
@@ -774,6 +778,12 @@ impl Channel {
             None
         });
         let sync_out = (!shared.is_empty()).then_some(&self.sync_out);
+        // the timeline is of the channel's job syncpoint
+        let signal = self
+            .timeline
+            .as_ref()
+            .filter(|_| submit.hdr.syncpt_id == self.syncpt)
+            .map(|tl| tl.signal());
         args.value = self
             .tegra
             .channel_submit(
@@ -785,8 +795,12 @@ impl Channel {
                 &job.words,
                 sync_in,
                 sync_out,
+                signal.as_slice(),
             )
             .inspect_err(|e| events::flush_error(class, -e.raw_os_error()))?;
+        if let (Some(tl), Some(signal)) = (&self.timeline, signal) {
+            tl.queued(signal.point, args.value);
+        }
         if let Err(e) = self.fence(&shared) {
             events::sync_out_error(class, -e.raw_os_error());
         }

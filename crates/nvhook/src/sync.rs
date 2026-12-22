@@ -37,7 +37,7 @@ const DMA_BUF_IOCTL_IMPORT_SYNC_FILE: Opcode = opcode::write::<DmaBufSyncFile>(b
 const SYNC_IOC_MERGE: Opcode = opcode::read_write::<SyncMergeData>(b'>', 3);
 
 /// Takes over an fd the kernel just returned.
-fn owned(fd: i32) -> Result<OwnedFd, Errno> {
+pub fn owned(fd: i32) -> Result<OwnedFd, Errno> {
     if fd < 0 {
         return Err(Errno::IO);
     }

@@ -22,6 +22,7 @@ mod device;
 mod dl;
 mod drm;
 mod events;
+mod explicit;
 mod hooks;
 mod init;
 mod nvhost;

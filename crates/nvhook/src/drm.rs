@@ -151,10 +151,29 @@ pub mod abi {
         pub syncobj_in: u32,
         pub syncobj_out: u32,
         pub syncpt: SubmitSyncpt,
+        pub num_syncobj_waits: u32,
+        pub num_syncobj_signals: u32,
+        pub syncobj_waits_ptr: u64,
+        pub syncobj_signals_ptr: u64,
+    }
+
+    /// DRM_TEGRA_CHANNEL_CAP_SYNCOBJS: the submit reads the syncobj arrays.
+    pub const CHANNEL_CAP_SYNCOBJS: u32 = 1 << 1;
+
+    /// A syncobj point a job waits for or signals, 0 for a binary syncobj.
+    #[repr(C)]
+    #[derive(Clone, Copy, Pod, Zeroable, Default)]
+    pub struct SubmitSyncobj {
+        pub handle: u32,
+        pub flags: u32,
+        pub point: u64,
     }
 
     /// DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_IMPORT_SYNC_FILE
     pub const SYNCOBJ_IMPORT_SYNC_FILE: u32 = 1;
+    /// DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_EXPORT_SYNC_FILE and _TIMELINE
+    pub const SYNCOBJ_EXPORT_SYNC_FILE: u32 = 1;
+    pub const SYNCOBJ_EXPORT_TIMELINE: u32 = 2;
 
     #[repr(C)]
     #[derive(Clone, Copy, Pod, Zeroable, Default)]
@@ -192,6 +211,8 @@ const SYNCPOINT_ALLOCATE: Opcode = drm_iowr::<abi::SyncpointAllocate>(0x20);
 const SYNCPOINT_FREE: Opcode = drm_iowr::<abi::SyncpointAllocate>(0x21);
 /// DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE, a core ioctl
 const SYNCOBJ_FD_TO_HANDLE: Opcode = opcode::read_write::<abi::SyncobjHandle>(b'd', 0xc2);
+/// DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD, a core ioctl
+const SYNCOBJ_HANDLE_TO_FD: Opcode = opcode::read_write::<abi::SyncobjHandle>(b'd', 0xc1);
 
 /// DRM_TEGRA_NO_TIMEOUT
 pub const NO_TIMEOUT: u32 = u32::MAX;
@@ -305,14 +326,21 @@ impl Tegra {
         Ok(args.value)
     }
 
-    /// A channel to the engine of host1x class `class`, as a context.
-    pub fn channel_open(&self, class: u32) -> Result<u32, Errno> {
+    /// A channel to the engine of host1x class `class`, as a context, and
+    /// its capabilities.
+    pub fn channel_open(&self, class: u32) -> Result<(u32, u32), Errno> {
         let mut args = abi::ChannelOpen {
             host1x_class: class,
             ..Default::default()
         };
         self.ioctl::<CHANNEL_OPEN, _>(&mut args)?;
-        Ok(args.context)
+        Ok((args.context, args.capabilities))
+    }
+
+    /// Whether syncobjs can be timelines.
+    pub fn has_timelines(&self) -> bool {
+        drm::Device::get_driver_capability(self, drm::DriverCapability::TimelineSyncObj)
+            .is_ok_and(|v| v != 0)
     }
 
     pub fn channel_close(&self, context: u32) -> Result<(), Errno> {
@@ -339,8 +367,9 @@ impl Tegra {
     }
 
     /// Queues a job incrementing `syncpt`, one of ours, by `increments`,
-    /// after the fence of `syncobj_in`, signalling `syncobj_out` when done.
-    /// Returns the value it ends at.
+    /// after the fence of `syncobj_in`, signalling `syncobj_out` and the
+    /// `signals` points when done, the latter only on channels with
+    /// [`abi::CHANNEL_CAP_SYNCOBJS`]. Returns the value it ends at.
     #[allow(clippy::too_many_arguments)]
     pub fn channel_submit(
         &self,
@@ -352,6 +381,7 @@ impl Tegra {
         words: &[u32],
         syncobj_in: Option<&Syncobj>,
         syncobj_out: Option<&Syncobj>,
+        signals: &[abi::SubmitSyncobj],
     ) -> Result<u32, Errno> {
         let mut args = abi::ChannelSubmit {
             context,
@@ -368,14 +398,22 @@ impl Tegra {
                 increments,
                 ..Default::default()
             },
+            num_syncobj_signals: signals.len() as u32,
+            syncobj_signals_ptr: signals.as_ptr() as u64,
+            ..Default::default()
         };
         self.ioctl::<CHANNEL_SUBMIT, _>(&mut args)?;
         Ok(args.syncpt.value)
     }
 
-    /// A binary syncobj, without a fence.
+    /// A syncobj, binary or a timeline, without a fence, or with a
+    /// signalled one.
     pub fn syncobj_create(&'static self) -> Result<Syncobj, Errno> {
-        let handle = self.create_syncobj(false).map_err(errno)?;
+        self.syncobj_create_signaled(false)
+    }
+
+    pub fn syncobj_create_signaled(&'static self, signaled: bool) -> Result<Syncobj, Errno> {
+        let handle = self.create_syncobj(signaled).map_err(errno)?;
         Ok(Syncobj {
             tegra: self,
             handle,
@@ -414,6 +452,19 @@ impl Syncobj {
     /// Its fence, as a sync_file.
     pub fn export_sync_file(&self) -> Result<OwnedFd, Errno> {
         self.tegra.syncobj_to_fd(self.handle, true).map_err(errno)
+    }
+
+    /// The fence of a point of it as a timeline, as a sync_file.
+    pub fn export_point(&self, point: u64) -> Result<OwnedFd, Errno> {
+        let mut args = abi::SyncobjHandle {
+            handle: self.handle(),
+            flags: abi::SYNCOBJ_EXPORT_SYNC_FILE | abi::SYNCOBJ_EXPORT_TIMELINE,
+            fd: -1,
+            point,
+            ..Default::default()
+        };
+        self.tegra.ioctl::<SYNCOBJ_HANDLE_TO_FD, _>(&mut args)?;
+        crate::sync::owned(args.fd)
     }
 
     /// Replaces its fence with a sync_file's.
@@ -512,7 +563,8 @@ mod tests {
     fn opcodes() {
         assert_eq!(GEM_CREATE, 0xc0106440);
         assert_eq!(CHANNEL_OPEN, 0xc0186450);
-        assert_eq!(CHANNEL_SUBMIT, 0xc0406454);
+        assert_eq!(CHANNEL_SUBMIT, 0xc0586454);
+        assert_eq!(SYNCOBJ_HANDLE_TO_FD, 0xc01864c1);
         assert_eq!(SYNCOBJ_FD_TO_HANDLE, 0xc01864c2);
         assert_eq!(SYNCPOINT_ALLOCATE, 0xc0086460);
     }
