@@ -34,8 +34,8 @@ const CLASS_GR3D: u32 = 0x60;
 /// host1x class methods
 const HOST1X_WAIT_SYNCPT: u32 = 0x08;
 const HOST1X_WAIT_SYNCPT_BASE: u32 = 0x09;
-const HOST1X_INCR_SYNCPT_BASE: u32 = 0x0b;
-const HOST1X_LOAD_SYNCPT_BASE: u32 = 0x0c;
+const HOST1X_LOAD_SYNCPT_BASE: u32 = 0x0b;
+const HOST1X_INCR_SYNCPT_BASE: u32 = 0x0c;
 
 /// gr3d's render targets' addresses and parameters, with the pitch in bytes
 /// at bit 8, one register each of 16
@@ -546,7 +546,7 @@ mod tests {
         let words = [
             0xe000_0001, // ACQUIRE_MLOCK 1
             0x0000_0040, // SETCLASS host1x
-            0x200c_0001, // NONINCR LOAD_SYNCPT_BASE
+            0x200b_0001, // NONINCR LOAD_SYNCPT_BASE
             0x0100_0010, // base 1 = 16
             0x2009_0001, // NONINCR WAIT_SYNCPT_BASE
             0x0701_0002, // syncpoint 7, base 1, offset 2
@@ -574,6 +574,50 @@ mod tests {
                 Cmd::Wait {
                     syncpt: 7,
                     value: 18
+                },
+                Cmd::Gather(1)
+            ]
+        ));
+    }
+
+    /// An incremented base keeps waits relative: labwc's draws, which hung
+    /// the engine once their second wait passed at once.
+    #[test]
+    fn incr_base() {
+        let words = [
+            0x0000_0040, // SETCLASS host1x
+            0x2009_0001, // NONINCR WAIT_SYNCPT_BASE
+            0x0501_0005, // syncpoint 5, base 1, offset 5
+            0x200c_0001, // NONINCR INCR_SYNCPT_BASE
+            0x0100_0005, // base 1 += 5
+            0x2009_0001, // NONINCR WAIT_SYNCPT_BASE
+            0x0501_0001, // syncpoint 5, base 1, offset 1
+            0x0000_1800, // SETCLASS gr3d
+        ];
+        let tr = Translator {
+            class: CLASS_GR3D,
+            syncpt: 5,
+            base: 1,
+        };
+        let job = tr
+            .translate(
+                &[Gather {
+                    words: &words,
+                    relocs: &BTreeMap::new(),
+                }],
+                &mut MipPitch::default(),
+            )
+            .unwrap();
+        assert!(matches!(
+            job.cmds[..],
+            [
+                Cmd::WaitRelative {
+                    syncpt: 5,
+                    value: 5
+                },
+                Cmd::WaitRelative {
+                    syncpt: 5,
+                    value: 6
                 },
                 Cmd::Gather(1)
             ]
