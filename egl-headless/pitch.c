@@ -4,7 +4,10 @@
  * import, as a compositor does with its clients' buffers, and checks every
  * pixel: XB24, filled by the CPU with each pixel's coordinates.
  *
- * pitch [/dev/dri/cardN] [width...]
+ * pitch [/dev/dri/cardN] [width[/pitch]...]
+ *
+ * A width with a pitch tests only that one, and prints what the middle
+ * pixel shows.
  */
 
 #include <fcntl.h>
@@ -29,6 +32,8 @@
 static PFNEGLCREATEIMAGEKHRPROC create_image;
 static PFNEGLDESTROYIMAGEKHRPROC destroy_image;
 static PFNGLEGLIMAGETARGETTEXTURE2DOESPROC image_target_texture;
+/* what the middle pixel shows */
+static unsigned int mid_x, mid_y;
 
 static GLuint program(void)
 {
@@ -150,6 +155,12 @@ static int test(int drm, GLuint prog, unsigned int w, unsigned int pitch,
 				break;
 			}
 		}
+	{
+		uint8_t *p = back + ((H / 2) * w + w / 2) * 4;
+
+		mid_x = p[0] | (p[2] & 15) << 8;
+		mid_y = p[1] | (p[2] >> 4) << 8;
+	}
 	free(back);
 	glBindFramebuffer(GL_FRAMEBUFFER, 0);
 	glDeleteFramebuffers(1, &fbo);
@@ -170,17 +181,23 @@ int main(int argc, char **argv)
 	};
 	static const unsigned int aligns[] = { 4, 16, 32, 64, 256 };
 	const char *card = argc > 1 ? argv[1] : "/dev/dri/card0";
-	unsigned int widths[64], n = 0, i, a, failures = 0;
+	unsigned int widths[64], pitches[64], n = 0, i, a, failures = 0;
 	EGLDisplay dpy;
 	EGLContext ctx;
 	GLuint prog;
 	int drm;
 
-	for (i = 2; i < (unsigned int)argc && n < 64; i++)
+	setvbuf(stdout, NULL, _IONBF, 0);
+	/* width or width/pitch */
+	for (i = 2; i < (unsigned int)argc && n < 64; i++) {
+		const char *slash = strchr(argv[i], '/');
+
+		pitches[n] = slash ? atoi(slash + 1) : 0;
 		widths[n++] = atoi(argv[i]);
+	}
 	if (!n)
 		for (; n < sizeof(def) / sizeof(*def); n++)
-			widths[n] = def[n];
+			widths[n] = def[n], pitches[n] = 0;
 
 	drm = open(card, O_RDWR | O_CLOEXEC);
 	if (drm < 0) {
@@ -209,10 +226,18 @@ int main(int argc, char **argv)
 			unsigned int gx = 0, gy = 0;
 			int bad;
 
-			if (a && pitch == (w * 4 + aligns[a - 1] - 1) /
-					  aligns[a - 1] * aligns[a - 1])
+			if (pitches[i]) {
+				if (a)
+					continue;
+				pitch = pitches[i];
+			} else if (a && pitch == (w * 4 + aligns[a - 1] - 1) /
+						 aligns[a - 1] * aligns[a - 1]) {
 				continue;
+			}
 			bad = test(drm, prog, w, pitch, &gx, &gy);
+			if (pitches[i])
+				printf("w %4u pitch %5u: (%u,%u) shows (%u,%u)\n", w, pitch,
+				       w / 2, H / 2, mid_x, mid_y);
 			if (bad < 0) {
 				printf("w %4u pitch %5u (align %3u): ok\n", w, pitch, al);
 			} else {
