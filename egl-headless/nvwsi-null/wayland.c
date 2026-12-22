@@ -7,9 +7,10 @@
  * Everything runs on an event queue of our own, with wrappers of the app's
  * display and surface, so EGL never dispatches the app's events. A buffer is
  * free until handed out for rendering (get_buffers), attached and committed
- * on present, and free again once the compositor releases it. Presenting
- * waits for the rendering to finish, as there is no implicit sync, and, at
- * swap interval 1, for the previous frame's callback. At 0, which Qt asks
+ * on present, and free again once the compositor releases it. The
+ * compositor waits for the rendering through the dma-buf's fences, which
+ * nvhook adds as it submits. Presenting waits, at swap interval 1, for the
+ * previous frame's callback. At 0, which Qt asks
  * for and throttles itself, it doesn't: compositors don't call back hidden
  * surfaces. Buffers of a resized window are reallocated as they become free.
  *
@@ -248,11 +249,6 @@ NvError nvwl_present(struct nvwsi_window *win, struct nvwsi_buffer *buf)
 
 	if (!wl->egl_window)
 		return NV_NOT_SUPPORTED;
-
-	/* the compositor reads it at once, there is no implicit sync */
-	if (buf->has_fence &&
-	    NvRmFenceWait(win->ctx->rm, &buf->fence, 0xffffffff))
-		fprintf(stderr, "nvwsi: waiting for frame %u failed\n", win->frame);
 
 	if (swap_interval()) {
 		/* one frame in flight */
