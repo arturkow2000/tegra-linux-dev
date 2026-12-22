@@ -283,23 +283,12 @@
               pkgsMusl.pkgsBuildBuild.b4
               # Tools
               (pkgsMusl.pkgsBuildBuild.sccache.overrideAttrs (old: rec {
-                # Kernel passes `-meabi gnu` on ARM; unpatched sccache treats `gnu`
-                # as a second input file and refuses to cache every compile.
-                version = "0.20.0";
-                src = pkgsMusl.fetchFromGitHub {
-                  owner = "mozilla";
-                  repo = "sccache";
-                  rev = "v${version}";
-                  hash = "sha256-PD4BZ9V3qfcpAqn7f80KdOGIsKwJVwZcK5HlFXfcrrI=";
-                };
-                cargoHash = "sha256-aWKgnxyqwXs0m2hC+5Da8hdn93WC7ZK85vi5bQk5qB8=";
                 patches = (old.patches or [ ]) ++ [
                   (pkgsMusl.fetchurl {
                     url = "https://patch-diff.githubusercontent.com/raw/mozilla/sccache/pull/2795.diff";
-                    hash = "sha256-IAI5cvNZldUChZslnfNjMXmYwrjtx/yr46kU1fd1Ndo=";
+                    hash = "sha256-la2p/zCqQmIVuLMX1DOwbQoH9N/jm7MgUudRezzM5ZE=";
                   })
                 ];
-                buildInputs = (old.buildInputs or [ ]) ++ [ pkgsMusl.pkgsBuildBuild.aws-lc ];
               }))
               pkgsMusl.pkgsBuildBuild.cmake
               pkgsMusl.pkgsBuildBuild.wayland-scanner
