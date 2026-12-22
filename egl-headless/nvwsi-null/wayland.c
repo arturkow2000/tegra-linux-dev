@@ -7,9 +7,13 @@
  * Everything runs on an event queue of our own, with wrappers of the app's
  * display and surface, so EGL never dispatches the app's events. A buffer is
  * free until handed out for rendering (get_buffers), attached and committed
- * on present, and free again once the compositor releases it. The
- * compositor waits for the rendering through the dma-buf's fences, which
- * nvhook adds as it submits. Presenting waits, at swap interval 1, for the
+ * on present, and free again once the compositor releases it.
+ *
+ * With the compositor's wp_linux_drm_syncobj_manager_v1 and nvhook's explicit
+ * sync, each frame comes with an acquire point of the window's timeline
+ * syncobj, the fence of its rendering, and a release point, which the jobs
+ * rendering into the buffer again wait for on the GPU. Without them,
+ * presenting waits for the rendering. Presenting waits, at swap interval 1, for the
  * previous frame's callback. At 0, which Qt asks
  * for and throttles itself, it doesn't: compositors don't call back hidden
  * surfaces. Buffers of a resized window are reallocated as they become free.
@@ -22,13 +26,18 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <limits.h>
+#include <stdint.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <unistd.h>
+
+#include <drm.h>
 
 #include <wayland-client.h>
 #include <wayland-egl-backend.h>
 
 #include "linux-dmabuf-v1-client.h"
+#include "linux-drm-syncobj-v1-client.h"
 #include "nvwsi.h"
 
 struct nvwl_window {
@@ -39,6 +48,14 @@ struct nvwl_window {
 	struct zwp_linux_dmabuf_v1 *dmabuf;	/* on queue */
 	struct wl_egl_window *egl_window;	/* NULL once the app destroyed it */
 	struct wl_callback *frame;		/* the last commit's, until done */
+
+	/* explicit sync, if the compositor and nvhook have it */
+	struct wp_linux_drm_syncobj_manager_v1 *syncobj;	/* on queue */
+	struct wp_linux_drm_syncobj_surface_v1 *sync_surface;
+	struct wp_linux_drm_syncobj_timeline_v1 *timeline;
+	int drm_fd;				/* nvhook's */
+	uint32_t handle;			/* the timeline syncobj */
+	uint64_t point;				/* its last point */
 };
 
 static struct nvwl_window *to_wl(struct nvwsi_window *win)
@@ -63,6 +80,10 @@ static void registry_global(void *data, struct wl_registry *registry,
 	    version >= 3)
 		wl->dmabuf = wl_registry_bind(registry, name,
 					      &zwp_linux_dmabuf_v1_interface, 3);
+	else if (!strcmp(interface,
+			 wp_linux_drm_syncobj_manager_v1_interface.name))
+		wl->syncobj = wl_registry_bind(registry, name,
+				&wp_linux_drm_syncobj_manager_v1_interface, 1);
 }
 
 static void registry_global_remove(void *data, struct wl_registry *registry,
@@ -74,6 +95,159 @@ static void registry_global_remove(void *data, struct wl_registry *registry,
 static const struct wl_registry_listener registry_listener = {
 	registry_global, registry_global_remove,
 };
+
+static int drm_ioctl(int fd, unsigned long request, void *arg)
+{
+	int ret;
+
+	do
+		ret = ioctl(fd, request, arg);
+	while (ret < 0 && (errno == EINTR || errno == EAGAIN));
+	return ret;
+}
+
+/*
+ * A timeline syncobj of the window on nvhook's DRM file, for the
+ * compositor's acquire and release points. Without, frames are synced by
+ * waiting for them.
+ */
+static void sync_init(struct nvwl_window *wl)
+{
+	struct drm_syncobj_create create = { 0 };
+	struct drm_syncobj_handle export = { 0 };
+
+	if (!wl->syncobj || nvhook_explicit_sync() <= 0)
+		goto none;
+	wl->drm_fd = nvhook_drm_fd();
+	if (wl->drm_fd < 0 ||
+	    drm_ioctl(wl->drm_fd, DRM_IOCTL_SYNCOBJ_CREATE, &create))
+		goto none;
+	wl->handle = create.handle;
+	export.handle = wl->handle;
+	if (drm_ioctl(wl->drm_fd, DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD, &export)) {
+		struct drm_syncobj_destroy destroy = { .handle = wl->handle };
+
+		drm_ioctl(wl->drm_fd, DRM_IOCTL_SYNCOBJ_DESTROY, &destroy);
+		goto none;
+	}
+	wl->timeline = wp_linux_drm_syncobj_manager_v1_import_timeline(
+		wl->syncobj, export.fd);
+	close(export.fd);
+	wl->sync_surface = wp_linux_drm_syncobj_manager_v1_get_surface(
+		wl->syncobj, wl->surface);
+	TRACE("(%p) syncobj %u", (void *)wl, wl->handle);
+	return;
+
+none:
+	fprintf(stderr, "nvwsi: no explicit sync, presenting waits for rendering\n");
+}
+
+static void sync_fini(struct nvwl_window *wl)
+{
+	if (wl->sync_surface) {
+		struct drm_syncobj_destroy destroy = { .handle = wl->handle };
+
+		wp_linux_drm_syncobj_surface_v1_destroy(wl->sync_surface);
+		wp_linux_drm_syncobj_timeline_v1_destroy(wl->timeline);
+		drm_ioctl(wl->drm_fd, DRM_IOCTL_SYNCOBJ_DESTROY, &destroy);
+	}
+	if (wl->syncobj)
+		wp_linux_drm_syncobj_manager_v1_destroy(wl->syncobj);
+}
+
+/*
+ * The thread's next jobs, which render into the buffer, wait for the
+ * compositor's release of it. Waits here only until it's queued.
+ */
+static void sync_wait_release(struct nvwl_window *wl, struct nvwsi_buffer *buf)
+{
+	struct drm_syncobj_timeline_wait wait = {
+		.handles = (uintptr_t)&wl->handle,
+		.points = (uintptr_t)&buf->release,
+		.timeout_nsec = INT64_MAX,
+		.count_handles = 1,
+	};
+	struct drm_syncobj_handle export = {
+		.handle = wl->handle,
+		.flags = DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_EXPORT_SYNC_FILE |
+			 DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_TIMELINE,
+		.point = buf->release,
+	};
+	int ret = -1;
+
+	if (!buf->release)
+		return;
+	wait.flags = DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE;
+	if (!drm_ioctl(wl->drm_fd, DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT, &wait) &&
+	    !drm_ioctl(wl->drm_fd, DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD, &export)) {
+		ret = nvhook_thread_wait(export.fd);
+		close(export.fd);
+	}
+	if (ret < 0) {
+		/* shortcut: wait for it here */
+		wait.flags = DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT;
+		if (drm_ioctl(wl->drm_fd, DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT, &wait))
+			fprintf(stderr, "nvwsi: waiting for a buffer release failed: %d\n",
+				errno);
+	}
+	buf->release = 0;
+}
+
+/*
+ * The acquire and release points of the buffer's frame: the fence of its
+ * rendering, and what it may be rendered into again after. Waits for the
+ * rendering without explicit sync.
+ */
+static void sync_frame(struct nvwsi_window *win, struct nvwsi_buffer *buf)
+{
+	struct nvwl_window *wl = to_wl(win);
+	struct drm_syncobj_handle import = {
+		.handle = wl->handle,
+		.flags = DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_IMPORT_SYNC_FILE |
+			 DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_TIMELINE,
+		.fd = -1,
+	};
+	struct drm_syncobj_timeline_array signal = {
+		.handles = (uintptr_t)&wl->handle,
+		.points = (uintptr_t)&import.point,
+		.count_handles = 1,
+	};
+	uint64_t acquire, release;
+
+	if (!wl->sync_surface) {
+		if (buf->has_fence &&
+		    NvRmFenceWait(win->ctx->rm, &buf->fence, 0xffffffff))
+			fprintf(stderr, "nvwsi: waiting for frame %u failed\n",
+				win->frame);
+		return;
+	}
+
+	acquire = ++wl->point;
+	release = ++wl->point;
+	import.point = acquire;
+	if (buf->has_fence)
+		import.fd = nvhook_fence_sync_file(buf->fence.syncpt_id,
+						   buf->fence.value);
+	if (import.fd >= 0) {
+		if (drm_ioctl(wl->drm_fd, DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE,
+			      &import))
+			import.fd = -1;
+		else
+			close(import.fd);
+	}
+	if (import.fd < 0) {
+		/* shortcut: a fence of no job of ours, or none */
+		if (buf->has_fence)
+			NvRmFenceWait(win->ctx->rm, &buf->fence, 0xffffffff);
+		drm_ioctl(wl->drm_fd, DRM_IOCTL_SYNCOBJ_TIMELINE_SIGNAL, &signal);
+	}
+
+	wp_linux_drm_syncobj_surface_v1_set_acquire_point(wl->sync_surface,
+		wl->timeline, acquire >> 32, (uint32_t)acquire);
+	wp_linux_drm_syncobj_surface_v1_set_release_point(wl->sync_surface,
+		wl->timeline, release >> 32, (uint32_t)release);
+	buf->release = release;
+}
 
 /* The app destroyed the wl_egl_window before the EGL surface. */
 static void egl_window_destroyed(void *data)
@@ -114,6 +288,7 @@ NvError nvwl_window_create(struct nvwsi_window *win, void *native,
 		fprintf(stderr, "nvwsi: the compositor has no zwp_linux_dmabuf_v1 v3\n");
 		return NV_NOT_SUPPORTED;
 	}
+	sync_init(wl);
 
 	egl_window->driver_private = wl;
 	egl_window->destroy_window_callback = egl_window_destroyed;
@@ -209,6 +384,7 @@ int nvwl_get_back(struct nvwsi_window *win)
 	}
 	if (!buf->wl && buffer_export(wl, buf))
 		return -1;
+	sync_wait_release(wl, buf);
 
 	buf->state = BUFFER_RENDERING;
 	TRACE("(%p) buffer %u, %ux%u", (void *)win,
@@ -260,6 +436,7 @@ NvError nvwl_present(struct nvwsi_window *win, struct nvwsi_buffer *buf)
 		wl->frame = NULL;
 	}
 
+	sync_frame(win, buf);
 	wl_surface_attach(wl->surface, buf->wl, 0, 0);
 	wl_surface_damage(wl->surface, 0, 0, INT32_MAX, INT32_MAX);
 	if (swap_interval()) {
@@ -289,6 +466,7 @@ void nvwl_window_destroy(struct nvwsi_window *win)
 	}
 	if (wl->frame)
 		wl_callback_destroy(wl->frame);
+	sync_fini(wl);
 	if (wl->dmabuf)
 		zwp_linux_dmabuf_v1_destroy(wl->dmabuf);
 	if (wl->egl_window) {

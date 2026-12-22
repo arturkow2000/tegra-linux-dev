@@ -120,7 +120,8 @@ if(NOT WAYLAND_SCANNER OR NOT EXISTS "${WAYLAND_INCLUDE_DIR}/wayland-client.h"
 else()
     set(protocols
         "${WAYLAND_PROTOCOLS_DIR}/stable/xdg-shell/xdg-shell.xml"
-        "${WAYLAND_PROTOCOLS_DIR}/stable/linux-dmabuf/linux-dmabuf-v1.xml")
+        "${WAYLAND_PROTOCOLS_DIR}/stable/linux-dmabuf/linux-dmabuf-v1.xml"
+        "${WAYLAND_PROTOCOLS_DIR}/staging/linux-drm-syncobj/linux-drm-syncobj-v1.xml")
     set(protocol_sources)
     foreach(xml ${protocols})
         get_filename_component(name "${xml}" NAME_WE)
@@ -164,9 +165,12 @@ else()
     # libnvwsi's Wayland windows
     target_sources(nvwsi PRIVATE nvwsi-null/wayland.c
         "${CMAKE_CURRENT_BINARY_DIR}/linux-dmabuf-v1.c"
-        "${CMAKE_CURRENT_BINARY_DIR}/linux-dmabuf-v1-client.h")
+        "${CMAKE_CURRENT_BINARY_DIR}/linux-dmabuf-v1-client.h"
+        "${CMAKE_CURRENT_BINARY_DIR}/linux-drm-syncobj-v1.c"
+        "${CMAKE_CURRENT_BINARY_DIR}/linux-drm-syncobj-v1-client.h")
     target_include_directories(nvwsi PRIVATE
-        "${CMAKE_CURRENT_BINARY_DIR}" "${WAYLAND_INCLUDE_DIR}")
+        "${CMAKE_CURRENT_BINARY_DIR}" "${WAYLAND_INCLUDE_DIR}"
+        "${LIBDRM_INCLUDE_DIR}/libdrm")
     target_link_libraries(nvwsi PRIVATE "${WAYLAND_CLIENT_LIBRARY}")
     target_link_options(nvwsi PRIVATE "-Wl,-rpath-link,${CMAKE_BINARY_DIR}/sysroot")
 endif()

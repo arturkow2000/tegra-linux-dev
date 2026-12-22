@@ -77,6 +77,12 @@ int nvhook_open(const char *path, int flags);
 int nvhook_ioctl(int fd, unsigned long request, void *arg);
 int nvhook_close(int fd);
 
+/* its explicit sync, see crates/nvhook/src/explicit.rs */
+int nvhook_explicit_sync(void);
+int nvhook_drm_fd(void);
+int nvhook_fence_sync_file(uint32_t syncpt, uint32_t value);
+int nvhook_thread_wait(int fd);
+
 /* DRM/GBM fourccs */
 #define FOURCC(a, b, c, d) \
 	((uint32_t)(a) | (uint32_t)(b) << 8 | (uint32_t)(c) << 16 | (uint32_t)(d) << 24)
@@ -120,6 +126,7 @@ struct nvwsi_buffer {
 	unsigned int queued;		/* present order, GBM surfaces only */
 	struct nvgbm_bo *bo;		/* GBM surfaces only */
 	struct wl_buffer *wl;		/* Wayland windows only */
+	uint64_t release;		/* its release point, if explicitly synced */
 };
 
 /*
