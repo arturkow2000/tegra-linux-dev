@@ -276,6 +276,13 @@ NvError nvwsi_alloc_buffer(struct nvwsi_window *win, NvRmSurface *surf,
 	surf->color_format = color_format;
 	surf->layout = NV_RM_SURFACE_LAYOUT_PITCH;
 	NvRmSurfaceComputePitch(rm, 0, surf);
+	/*
+	 * The pitch is aligned to 32 bytes, but the blobs sample imported
+	 * dma-bufs (EGL_EXT_image_dma_buf_import, e.g. in the compositor) as
+	 * if it were aligned to 64, whatever pitch they were given, see the
+	 * pitch test.
+	 */
+	surf->pitch = (surf->pitch + 63) & ~63u;
 	size = NvRmSurfaceComputeSize(surf);
 	align = NvRmSurfaceComputeAlignment(rm, surf);
 	if (!size)
