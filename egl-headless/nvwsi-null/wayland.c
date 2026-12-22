@@ -8,13 +8,17 @@
  * display and surface, so EGL never dispatches the app's events. A buffer is
  * free until handed out for rendering (get_buffers), attached and committed
  * on present, and free again once the compositor releases it. Presenting
- * waits for the rendering to finish, as there is no implicit sync, and for
- * the previous frame's callback (swap interval 1). Buffers of a resized
- * window are reallocated as they become free.
+ * waits for the rendering to finish, as there is no implicit sync, and, at
+ * swap interval 1, for the previous frame's callback. At 0, which Qt asks
+ * for and throttles itself, it doesn't: compositors don't call back hidden
+ * surfaces. Buffers of a resized window are reallocated as they become free.
  *
  * Driven by the thread that owns the EGL surface, like the rest of a window.
  */
 
+#define _GNU_SOURCE
+
+#include <dlfcn.h>
 #include <errno.h>
 #include <limits.h>
 #include <string.h>
@@ -222,6 +226,22 @@ static void frame_done(void *data, struct wl_callback *cb, uint32_t time)
 
 static const struct wl_callback_listener frame_listener = { frame_done };
 
+/*
+ * The swap interval of the surface being swapped, which the EGL proxy keeps
+ * (egl-proxy/egl.c), 1 without it.
+ */
+static int swap_interval(void)
+{
+	static int (*fn)(void);
+	static int resolved;
+
+	if (!resolved) {
+		fn = (int (*)(void))dlsym(RTLD_DEFAULT, "nvegl_swap_interval");
+		resolved = 1;
+	}
+	return fn ? fn() : 1;
+}
+
 NvError nvwl_present(struct nvwsi_window *win, struct nvwsi_buffer *buf)
 {
 	struct nvwl_window *wl = to_wl(win);
@@ -234,15 +254,22 @@ NvError nvwl_present(struct nvwsi_window *win, struct nvwsi_buffer *buf)
 	    NvRmFenceWait(win->ctx->rm, &buf->fence, 0xffffffff))
 		fprintf(stderr, "nvwsi: waiting for frame %u failed\n", win->frame);
 
-	/* swap interval 1: one frame in flight */
-	while (wl->frame)
-		if (wl_display_dispatch_queue(wl->display, wl->queue) < 0)
-			return NV_NOT_SUPPORTED;
+	if (swap_interval()) {
+		/* one frame in flight */
+		while (wl->frame)
+			if (wl_display_dispatch_queue(wl->display, wl->queue) < 0)
+				return NV_NOT_SUPPORTED;
+	} else if (wl->frame) {
+		wl_callback_destroy(wl->frame);
+		wl->frame = NULL;
+	}
 
 	wl_surface_attach(wl->surface, buf->wl, 0, 0);
 	wl_surface_damage(wl->surface, 0, 0, INT32_MAX, INT32_MAX);
-	wl->frame = wl_surface_frame(wl->surface);
-	wl_callback_add_listener(wl->frame, &frame_listener, wl);
+	if (swap_interval()) {
+		wl->frame = wl_surface_frame(wl->surface);
+		wl_callback_add_listener(wl->frame, &frame_listener, wl);
+	}
 	wl_surface_commit(wl->surface);
 	wl_display_flush(wl->display);
 

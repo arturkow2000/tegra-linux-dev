@@ -25,6 +25,10 @@
  *    eglCreateImageKHR(EGL_NATIVE_PIXMAP_KHR) of a dma-buf pixmap, which the
  *    headless libnvwsi imports into nvmap (nvwsi_dmabuf.h).
  *  - eglGetProcAddress() gives the proxy's functions for what it exports.
+ *  - eglSwapInterval(), which the blob doesn't pass to libnvwsi: the proxy
+ *    keeps each surface's interval and tells the headless libnvwsi that of
+ *    the surface being swapped (nvegl_swap_interval()). Qt's Wayland
+ *    windows ask for 0 and throttle themselves.
  *
  * Errors of the proxy's own are reported by eglGetError() until the next
  * forwarded call.
@@ -160,8 +164,6 @@ FORWARD(EGLSurface, eglCreatePbufferSurface, (EGLDisplay dpy, EGLConfig config,
 FORWARD(EGLSurface, eglCreatePixmapSurface, (EGLDisplay dpy, EGLConfig config,
 	EGLNativePixmapType pixmap, const EGLint *attribs),
 	(dpy, config, pixmap, attribs))
-FORWARD(EGLBoolean, eglDestroySurface, (EGLDisplay dpy, EGLSurface surface),
-	(dpy, surface))
 FORWARD(EGLBoolean, eglQuerySurface, (EGLDisplay dpy, EGLSurface surface,
 	EGLint attrib, EGLint *value), (dpy, surface, attrib, value))
 FORWARD(EGLBoolean, eglBindAPI, (EGLenum api), (api))
@@ -177,8 +179,92 @@ FORWARD(EGLBoolean, eglBindTexImage, (EGLDisplay dpy, EGLSurface surface,
 	EGLint buffer), (dpy, surface, buffer))
 FORWARD(EGLBoolean, eglReleaseTexImage, (EGLDisplay dpy, EGLSurface surface,
 	EGLint buffer), (dpy, surface, buffer))
-FORWARD(EGLBoolean, eglSwapInterval, (EGLDisplay dpy, EGLint interval),
-	(dpy, interval))
+/* the swap intervals of surfaces, which aren't the default 1 */
+struct interval {
+	EGLSurface surface;
+	EGLint interval;
+	struct interval *next;
+};
+
+static struct interval *intervals;
+static pthread_mutex_t intervals_lock = PTHREAD_MUTEX_INITIALIZER;
+/* the interval of the surface the thread is swapping */
+static __thread EGLint swapping_interval = 1;
+
+/* Sets a surface's interval, or forgets it with the default. */
+static void set_interval(EGLSurface surface, EGLint interval)
+{
+	struct interval **i, *n;
+
+	pthread_mutex_lock(&intervals_lock);
+	for (i = &intervals; *i && (*i)->surface != surface; i = &(*i)->next)
+		;
+	if (*i && interval == 1) {
+		n = *i;
+		*i = n->next;
+		free(n);
+	} else if (*i) {
+		(*i)->interval = interval;
+	} else if (interval != 1 && (n = malloc(sizeof(*n)))) {
+		n->surface = surface;
+		n->interval = interval;
+		n->next = intervals;
+		intervals = n;
+	}
+	pthread_mutex_unlock(&intervals_lock);
+}
+
+static EGLint get_interval(EGLSurface surface)
+{
+	struct interval *i;
+	EGLint interval = 1;
+
+	pthread_mutex_lock(&intervals_lock);
+	for (i = intervals; i && i->surface != surface; i = i->next)
+		;
+	if (i)
+		interval = i->interval;
+	pthread_mutex_unlock(&intervals_lock);
+	return interval;
+}
+
+/* For the headless libnvwsi, presenting within eglSwapBuffers(). */
+EXPORT int nvegl_swap_interval(void)
+{
+	return swapping_interval;
+}
+
+/* Of the current draw surface, once the blob took it. */
+EXPORT EGLBoolean eglSwapInterval(EGLDisplay dpy, EGLint interval)
+{
+	static EGLBoolean (*fn)(EGLDisplay, EGLint);
+	static EGLSurface (*get_surface)(EGLint);
+	EGLSurface surface;
+
+	if (!fn) {
+		fn = real_sym("eglSwapInterval");
+		get_surface = real_sym("eglGetCurrentSurface");
+	}
+	proxy_error = EGL_SUCCESS;
+	if (!fn(dpy, interval))
+		return EGL_FALSE;
+	surface = get_surface(EGL_DRAW);
+	if (surface != EGL_NO_SURFACE)
+		set_interval(surface, interval < 0 ? 0 : interval);
+	TRACE("(%d) surface %p", interval, surface);
+	return EGL_TRUE;
+}
+
+EXPORT EGLBoolean eglDestroySurface(EGLDisplay dpy, EGLSurface surface)
+{
+	static EGLBoolean (*fn)(EGLDisplay, EGLSurface);
+
+	if (!fn)
+		fn = real_sym("eglDestroySurface");
+	proxy_error = EGL_SUCCESS;
+	set_interval(surface, 1);
+	return fn(dpy, surface);
+}
 
 
 FORWARD(EGLContext, eglGetCurrentContext, (void), ())
@@ -187,8 +273,16 @@ FORWARD(EGLDisplay, eglGetCurrentDisplay, (void), ())
 
 FORWARD(EGLBoolean, eglWaitGL, (void), ())
 FORWARD(EGLBoolean, eglWaitNative, (EGLint engine), (engine))
-FORWARD(EGLBoolean, eglSwapBuffers, (EGLDisplay dpy, EGLSurface surface),
-	(dpy, surface))
+EXPORT EGLBoolean eglSwapBuffers(EGLDisplay dpy, EGLSurface surface)
+{
+	static EGLBoolean (*fn)(EGLDisplay, EGLSurface);
+
+	if (!fn)
+		fn = real_sym("eglSwapBuffers");
+	proxy_error = EGL_SUCCESS;
+	swapping_interval = get_interval(surface);
+	return fn(dpy, surface);
+}
 FORWARD(EGLBoolean, eglCopyBuffers, (EGLDisplay dpy, EGLSurface surface,
 	EGLNativePixmapType target), (dpy, surface, target))
 
