@@ -480,7 +480,9 @@ EXPORT EGLBoolean eglQueryContext(EGLDisplay dpy, EGLContext ctx,
 }
 
 /* EGL_EXT_platform_base */
-
+__attribute__((alias("eglGetPlatformDisplayEXT")))
+EXPORT EGLDisplay eglGetPlatformDisplay(EGLenum platform, void *native,
+					   const EGLint *attribs);
 EXPORT EGLDisplay eglGetPlatformDisplayEXT(EGLenum platform, void *native,
 					   const EGLint *attribs)
 {
@@ -500,6 +502,11 @@ EXPORT EGLDisplay eglGetPlatformDisplayEXT(EGLenum platform, void *native,
 }
 
 /* native_window is the gbm_surface or wl_egl_window itself. */
+__attribute__((alias("eglCreatePlatformWindowSurfaceEXT")))
+EXPORT EGLSurface eglCreatePlatformWindowSurface(EGLDisplay dpy,
+						    EGLConfig config,
+						    void *native_window,
+						    const EGLint *attribs);
 EXPORT EGLSurface eglCreatePlatformWindowSurfaceEXT(EGLDisplay dpy,
 						    EGLConfig config,
 						    void *native_window,
@@ -606,6 +613,11 @@ static EGLint parse_dmabuf(const EGLint *attribs,
 	return EGL_SUCCESS;
 }
 
+__attribute__((alias("eglCreateImageKHR")))
+EXPORT EGLImageKHR eglCreateImage(EGLDisplay dpy, EGLContext ctx,
+				     EGLenum target, EGLClientBuffer buffer,
+				     const EGLint *attribs);
+
 EXPORT EGLImageKHR eglCreateImageKHR(EGLDisplay dpy, EGLContext ctx,
 				     EGLenum target, EGLClientBuffer buffer,
 				     const EGLint *attribs)
@@ -637,6 +649,14 @@ EXPORT EGLImageKHR eglCreateImageKHR(EGLDisplay dpy, EGLContext ctx,
 	proxy_error = EGL_SUCCESS;
 	return fn(dpy, EGL_NO_CONTEXT, EGL_NATIVE_PIXMAP_KHR,
 		  (EGLClientBuffer)&pix, NULL);
+}
+
+EXPORT EGLBoolean eglDestroyImage(EGLDisplay display, EGLImage image)
+{
+	static PFNEGLDESTROYIMAGEKHRPROC fn;
+	if (!fn)
+		fn = real_proc("eglDestroyImageKHR");
+	return fn(display, image);
 }
 
 /* EGL_EXT_image_dma_buf_import_modifiers: linear only, not external only */
