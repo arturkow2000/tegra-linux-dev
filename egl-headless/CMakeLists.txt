@@ -16,7 +16,7 @@ foreach(lib libEGL.so.1 libGLESv2.so.2)
 endforeach()
 
 # Programs linked straight against the NVIDIA libEGL and libGLESv2
-foreach(app egl-headless triangle window platform dmabuf pitch fbo quads glslc)
+foreach(app egl-headless triangle window platform dmabuf pitch fbo quads glslc fill)
     add_executable(${app})
     target_include_directories(${app} PRIVATE "${KHRONOS_INCLUDE_DIR}")
     target_compile_options(${app} PRIVATE -Wall -Wextra)
@@ -40,6 +40,7 @@ target_sources(pitch PRIVATE pitch.c)
 target_sources(fbo PRIVATE fbo.c)
 target_sources(quads PRIVATE quads.c)
 target_sources(glslc PRIVATE glslc.c)
+target_sources(fill PRIVATE fill.c)
 
 # Headless libnvwsi.so replacing the L4T one, which needs NVIDIA's X driver,
 # with a GBM backend for Mesa's libgbm built in. Deployed to their own
@@ -187,3 +188,11 @@ endif()
 target_link_libraries(egl_proxy PRIVATE "${NVHOOK_LIBRARY}")
 # libnvwsi and its GBM backend use the emulated nvmap too
 target_link_libraries(nvwsi PRIVATE "${NVHOOK_LIBRARY}")
+
+# CPU bandwidth of Tegra DRM GEM mappings
+add_executable(wcbench wcbench.c)
+target_compile_options(wcbench PRIVATE -Wall -Wextra -O2)
+
+# Times syncpoint increments by polling
+add_executable(spoll spoll.c)
+target_compile_options(spoll PRIVATE -Wall -Wextra -O2)
