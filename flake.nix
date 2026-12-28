@@ -273,6 +273,8 @@
               pkgsMusl.pkgsBuildBuild.poppler-utils
               pkgsMusl.pkgsBuildBuild.mupdf
               pkgsMusl.pkgsBuildBuild.pdfgrep
+              # For Claude (frames from videos)
+              pkgsMusl.pkgsBuildBuild.ffmpeg-headless
               # Linux
               pkgsMusl.pkgsBuildBuild.flex
               pkgsMusl.pkgsBuildBuild.bison
