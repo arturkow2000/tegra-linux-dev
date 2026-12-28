@@ -771,6 +771,9 @@ impl Channel {
             tl.queued(signal.point, args.value);
         }
         events::flush(class, submit.hdr.syncpt_id, args.value);
+        if !job.draws.is_empty() {
+            crate::prof::submitted(args.value, &job.draws);
+        }
         for r in &job.relocs {
             if let Target::Handle(h) = &r.target {
                 h.used(submit.hdr.syncpt_id, args.value);

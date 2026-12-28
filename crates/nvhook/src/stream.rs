@@ -24,6 +24,7 @@ use rustix::io::Errno;
 use crate::{
     events,
     nvmap::{self, Handle},
+    prof,
 };
 
 const CLASS_HOST1X: u32 = 0x01;
@@ -156,6 +157,9 @@ pub struct Job {
     pub cmds: Vec<Cmd>,
     pub relocs: Vec<Reloc>,
     pub repitch: Vec<Repitch>,
+    /// Descriptions of the draws, each followed by an increment of
+    /// [`prof::syncpt`].
+    pub draws: Vec<String>,
 }
 
 /// The blobs' relocations of a gather by word: target, offset and shift.
@@ -187,6 +191,8 @@ impl Translator {
             mip,
             pseq_addr: None,
             pseq_inlining: false,
+            prof: (self.class == CLASS_GR3D).then(prof::syncpt).flatten(),
+            draw: DrawState::default(),
         };
         for g in gathers {
             t.gather(g)?;
@@ -226,7 +232,30 @@ struct State<'a> {
     pseq_addr: Option<u32>,
     /// In a command list inlined, see [`State::inline_fetch`].
     pseq_inlining: bool,
+    /// The syncpoint to follow draws with increments of, see [`prof`].
+    prof: Option<u32>,
+    draw: DrawState,
 }
+
+/// What the next draw uses, for [`prof`].
+#[derive(Default)]
+struct DrawState {
+    /// Render targets and textures by register, as `handle+offset/size`.
+    targets: BTreeMap<u32, String>,
+    /// Texture descriptors by register.
+    descs: BTreeMap<u32, u32>,
+    /// Fragment and vertex program words uploaded since the last draw.
+    uploads: u32,
+    /// Fragment sequencer fetches since the last draw.
+    fetches: u32,
+    /// The draw registers written, with their values.
+    regs: Vec<(u32, u32)>,
+    params: u32,
+}
+
+/// gr3d's registers that start a draw, and the draw parameters before.
+const GR3D_DRAW: std::ops::RangeInclusive<u32> = 0x122..=0x123;
+const GR3D_DRAW_PARAMS: u32 = 0x120;
 
 /// Mipmapped textures are laid out with every level a power of two wide
 /// (GL_NV_texture_npot_2D_mipmap), as the sampler finds them from their
@@ -412,6 +441,10 @@ impl State<'_> {
                                 .write(&mut self.job, reg, word & 0xffff, true, None);
                             self.mip.flush(&mut self.job.words);
                         }
+                        self.note(reg, word & 0xffff, None);
+                        if !self.draw.regs.is_empty() {
+                            self.end_draw();
+                        }
                     }
                     continue;
                 }
@@ -460,8 +493,81 @@ impl State<'_> {
                 self.mip.flush(&mut self.job.words);
             }
             i += regs.len();
+            if !self.draw.regs.is_empty() {
+                self.end_draw();
+            }
         }
         Ok(())
+    }
+
+    /// Follows a draw with an increment of the profiling syncpoint, and
+    /// describes it.
+    fn end_draw(&mut self) {
+        let Some(syncpt) = self.prof else {
+            return;
+        };
+        // OP_DONE, in the engine's class
+        self.job.words.extend([0x2000_0001, 1 << 8 | syncpt]);
+        let d = std::mem::take(&mut self.draw.regs);
+        let mut s = String::new();
+        use std::fmt::Write;
+        for (r, v) in &d {
+            let _ = write!(s, "r{r:x}={v:x} ");
+        }
+        let _ = write!(
+            s,
+            "p={:x} up={} fetch={}",
+            self.draw.params, self.draw.uploads, self.draw.fetches
+        );
+        for (r, t) in &self.draw.targets {
+            let _ = write!(s, " {r:x}={t}");
+            if (GR3D_TEX_ADDR..GR3D_TEX_ADDR + 16).contains(r) {
+                let n = r - GR3D_TEX_ADDR;
+                let d0 = self
+                    .draw
+                    .descs
+                    .get(&(GR3D_TEX_DESC + 2 * n))
+                    .copied()
+                    .unwrap_or(0);
+                let d1 = self
+                    .draw
+                    .descs
+                    .get(&(GR3D_TEX_DESC + 2 * n + 1))
+                    .copied()
+                    .unwrap_or(0);
+                let _ = write!(s, ":{d0:x}:{d1:x}");
+            }
+        }
+        self.draw.uploads = 0;
+        self.draw.fetches = 0;
+        self.job.draws.push(s);
+    }
+
+    /// For [`prof`]: what a register write tells about the next draw.
+    fn note(&mut self, reg: u32, data: u32, target: Option<String>) {
+        if self.prof.is_none() || self.class != CLASS_GR3D {
+            return;
+        }
+        match reg {
+            r if GR3D_DRAW.contains(&r) => self.draw.regs.push((r, data)),
+            GR3D_DRAW_PARAMS => self.draw.params = data,
+            0x541 | 0x601 | 0x604 | 0x701 | 0x801 | 0x804 | 0x806 | 0x901 | 0x206 => {
+                self.draw.uploads += 1
+            }
+            r if GR3D_PSEQ_CMD.contains(&r) && pseq_takes_addr(data) => self.draw.fetches += 1,
+            r if (GR3D_TEX_DESC..GR3D_TEX_DESC + 32).contains(&r) => {
+                self.draw.descs.insert(r, data);
+            }
+            r if (GR3D_TEX_ADDR..GR3D_TEX_ADDR + 16).contains(&r)
+                || (GR3D_RT_ADDR..GR3D_RT_ADDR + 16).contains(&r) =>
+            {
+                match target {
+                    Some(t) => self.draw.targets.insert(r, t),
+                    None => self.draw.targets.remove(&r),
+                };
+            }
+            _ => {}
+        }
     }
 
     /// For a fragment sequencer fetch of a command list, which sets the
@@ -552,6 +658,18 @@ impl State<'_> {
         } else {
             data
         };
+        if self.prof.is_some() {
+            let target = reloc.as_ref().map(|r| match &r.target {
+                Target::Handle(h) => format!(
+                    "{}+{:#x}/{}",
+                    h.id(),
+                    r.offset,
+                    h.memory().map_or(0, |m| m.gem().size())
+                ),
+                Target::Scratch => "scratch".into(),
+            });
+            self.note(reg, data, target);
+        }
         self.job.words.push(data);
         self.job.relocs.extend(reloc);
         Ok(())

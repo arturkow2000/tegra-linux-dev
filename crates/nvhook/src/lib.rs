@@ -27,5 +27,6 @@ mod hooks;
 mod init;
 mod nvhost;
 mod nvmap;
+mod prof;
 mod stream;
 mod sync;
