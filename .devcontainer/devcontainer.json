@@ -54,9 +54,11 @@
     },
     "runArgs": [
         "--mount=type=volume,source=claude-tegra-linux-dev,destination=/home/vscode/.claude",
-        "--mount=type=bind,source=/media/Toshiba/linux-tegra-ccache,destination=/var/cache/sccache"
+        "--mount=type=bind,source=/media/Toshiba/linux-tegra-ccache,destination=/var/cache/sccache",
+        "--mount=type=bind,source=/tmp/tambora-agent-mailbox,destination=/mailbox,bind-create-src"
     ],
     "postCreateCommand": "git config core.hooksPath .githooks",
+    "postStartCommand": "sudo chmod 1777 /mailbox",
     "containerEnv": {
         "CLAUDE_CONFIG_DIR": "/home/vscode/.claude",
         "SCCACHE_DIR": "/var/cache/sccache",
