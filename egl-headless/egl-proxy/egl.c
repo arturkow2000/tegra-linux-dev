@@ -13,9 +13,10 @@
  *    the headless libnvwsi handles. The client extensions are reported by
  *    eglQueryString(EGL_NO_DISPLAY, EGL_EXTENSIONS), which the blob fails.
  *  - EGL_KHR_no_config_context, emulated: a context made without a config
- *    gets a GLES2 renderable 8 bit RGB one picked here. That suits users
- *    making it current without surfaces (wlroots); with a surface of a
- *    different config, the blob may refuse it with EGL_BAD_MATCH.
+ *    gets a GLES2 renderable 8 bit RGB one without alpha, with depth and
+ *    stencil, picked here. That suits users making it current without
+ *    surfaces (wlroots) and Mutter's windows; with a surface of a config
+ *    with other sizes, the blob refuses it with EGL_BAD_MATCH.
  *  - EGL_KHR_surfaceless_context: the blob's fails with EGL_BAD_ALLOC when a
  *    context is made current without surfaces again, so a hidden 1x1
  *    pbuffer of the context's config is used instead, which
@@ -25,6 +26,11 @@
  *    eglCreateImageKHR(EGL_NATIVE_PIXMAP_KHR) of a dma-buf pixmap, which the
  *    headless libnvwsi imports into nvmap (nvwsi_dmabuf.h).
  *  - eglGetProcAddress() gives the proxy's functions for what it exports.
+ *  - eglGetProcAddress("glGetString") gives a wrapper fixing the blob's
+ *    GL_SHADING_LANGUAGE_VERSION, "OpenGL ES GLSL 1.00", to the form GLES
+ *    2.0 requires, "OpenGL ES GLSL ES 1.00": Mutter's Cogl refuses anything
+ *    else (and then crashes). Users taking glGetString from libGLESv2 still
+ *    get the blob's.
  *  - EGL_ANDROID_native_fence_sync and EGL_KHR_wait_sync, if nvhook has
  *    explicit sync (crates/nvhook/src/explicit.rs): a native fence sync made
  *    without an fd is the fence of the jobs the thread queued, after a
@@ -306,6 +312,30 @@ FORWARD(EGLBoolean, eglCopyBuffers, (EGLDisplay dpy, EGLSurface surface,
 static EGLSurface hidden_pbuffer(EGLDisplay dpy, EGLContext ctx);
 
 /* Failures are traced with their error, which stays reported. */
+/* Traces the sizes of a config, by id, for EGL_BAD_MATCH. */
+static void trace_config(EGLDisplay dpy, const char *what, EGLint id)
+{
+	static const EGLint names[] = {
+		EGL_RED_SIZE, EGL_GREEN_SIZE, EGL_BLUE_SIZE, EGL_ALPHA_SIZE,
+		EGL_DEPTH_SIZE, EGL_STENCIL_SIZE, EGL_SAMPLES,
+		EGL_NATIVE_VISUAL_ID, EGL_SURFACE_TYPE,
+	};
+	const EGLint attribs[] = { EGL_CONFIG_ID, id, EGL_NONE };
+	EGLint v[sizeof(names) / sizeof(names[0])] = { 0 };
+	EGLConfig config;
+	EGLint n;
+	unsigned int i;
+
+	if (!getenv("NVEGL_DEBUG") ||
+	    !eglChooseConfig(dpy, attribs, &config, 1, &n) || !n)
+		return;
+	for (i = 0; i < sizeof(names) / sizeof(names[0]); i++)
+		eglGetConfigAttrib(dpy, config, names[i], &v[i]);
+	TRACE(": %s config %d: rgba %d%d%d%d depth %d stencil %d samples %d"
+	      " visual %#x surfaces %#x", what, id, v[0], v[1], v[2], v[3],
+	      v[4], v[5], v[6], v[7], v[8]);
+}
+
 EXPORT EGLBoolean eglMakeCurrent(EGLDisplay dpy, EGLSurface draw,
 				 EGLSurface read, EGLContext ctx)
 {
@@ -330,6 +360,17 @@ EXPORT EGLBoolean eglMakeCurrent(EGLDisplay dpy, EGLSurface draw,
 		proxy_error = get_error();
 		TRACE("(%p, %p, %p, %p) failed: %#x", dpy, draw, read, ctx,
 		      proxy_error);
+		if (proxy_error == EGL_BAD_MATCH && getenv("NVEGL_DEBUG")) {
+			EGLint id = 0;
+
+			if (eglQueryContext(dpy, ctx, EGL_CONFIG_ID, &id))
+				trace_config(dpy, "context", id);
+			if (draw != EGL_NO_SURFACE &&
+			    eglQuerySurface(dpy, draw, EGL_CONFIG_ID, &id))
+				trace_config(dpy, "draw", id);
+			/* the queries reset it */
+			proxy_error = EGL_BAD_MATCH;
+		}
 	}
 	return ret;
 }
@@ -497,21 +538,36 @@ EXPORT EGLSurface eglGetCurrentSurface(EGLint readdraw)
 	return surface;
 }
 
-/* The config for contexts made without one, see the top of the file. */
+/*
+ * The config for contexts made without one, see the top of the file: the
+ * blob makes a context current only with surfaces of the same color, depth
+ * and stencil sizes, so this is the one Mutter's windows (XRGB8888 with
+ * depth and stencil) have.
+ */
 static EGLConfig pick_config(EGLDisplay dpy)
 {
 	static const EGLint attribs[] = {
 		EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
 		EGL_SURFACE_TYPE, EGL_WINDOW_BIT | EGL_PBUFFER_BIT,
 		EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8,
+		EGL_DEPTH_SIZE, 1, EGL_STENCIL_SIZE, 1,
 		EGL_NONE,
 	};
-	EGLConfig config;
-	EGLint n;
+	EGLConfig configs[64];
+	EGLint n, i, alpha, id;
 
-	if (!eglChooseConfig(dpy, attribs, &config, 1, &n) || !n)
+	if (!eglChooseConfig(dpy, attribs, configs, 64, &n) || !n)
 		return EGL_NO_CONFIG_KHR;
-	return config;
+	/* ChooseConfig takes any alpha size, prefer none */
+	for (i = 0; i < n; i++)
+		if (eglGetConfigAttrib(dpy, configs[i], EGL_ALPHA_SIZE, &alpha) &&
+		    !alpha)
+			break;
+	if (i == n)
+		i = 0;
+	if (eglGetConfigAttrib(dpy, configs[i], EGL_CONFIG_ID, &id))
+		trace_config(dpy, "picked", id);
+	return configs[i];
 }
 
 EXPORT EGLContext eglCreateContext(EGLDisplay dpy, EGLConfig config,
@@ -1010,6 +1066,40 @@ EXPORT EGLint eglDupNativeFenceFDANDROID(EGLDisplay dpy, EGLSyncKHR sync)
 	return fd < 0 ? EGL_NO_NATIVE_FENCE_FD_ANDROID : fd;
 }
 
+#define GL_SHADING_LANGUAGE_VERSION 0x8B8C
+
+/* Core GL, not from the blob's eglGetProcAddress(), which has none. */
+static void *gles_sym(const char *name)
+{
+	void *gles = dlopen("libGLESv2.so.2", RTLD_LAZY | RTLD_LOCAL);
+	void *sym = gles ? dlsym(gles, name) : NULL;
+
+	if (!sym) {
+		fprintf(stderr, "nvegl: no %s in libGLESv2.so.2\n", name);
+		abort();
+	}
+	return sym;
+}
+
+static const unsigned char *gl_get_string(unsigned int name)
+{
+	static const unsigned char *(*fn)(unsigned int);
+	static const char blob_prefix[] = "OpenGL ES GLSL ";
+	static __thread char fixed[64];
+	const char *s;
+
+	if (!fn)
+		fn = (const unsigned char *(*)(unsigned int))gles_sym("glGetString");
+	s = (const char *)fn(name);
+	if (name != GL_SHADING_LANGUAGE_VERSION || !s ||
+	    strncmp(s, blob_prefix, sizeof(blob_prefix) - 1) ||
+	    !strncmp(s + sizeof(blob_prefix) - 1, "ES ", 3))
+		return (const unsigned char *)s;
+	snprintf(fixed, sizeof(fixed), "OpenGL ES GLSL ES %s",
+		 s + sizeof(blob_prefix) - 1);
+	return (const unsigned char *)fixed;
+}
+
 /* The proxy's functions by name, the blob's for the rest. */
 EXPORT __eglMustCastToProperFunctionPointerType eglGetProcAddress(const char *name)
 {
@@ -1029,6 +1119,8 @@ EXPORT __eglMustCastToProperFunctionPointerType eglGetProcAddress(const char *na
 		if (own)
 			return (__eglMustCastToProperFunctionPointerType)own;
 	}
+	if (!strcmp(name, "glGetString"))
+		return (__eglMustCastToProperFunctionPointerType)gl_get_string;
 	if (!fn)
 		fn = real_sym("eglGetProcAddress");
 	return fn(name);
