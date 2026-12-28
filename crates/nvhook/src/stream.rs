@@ -58,6 +58,18 @@ const GR3D_TEX_LOG2_HEIGHT_SHIFT: u32 = 24;
 /// addresses as NVMAP_IOC_PARAM gave them, unrelocated, also in the list.
 const GR3D_PSEQ_CMD: std::ops::Range<u32> = 0x520..0x540;
 const GR3D_PSEQ_FETCH: u32 = 1;
+/// Those with 0 at the top nibble and a number at the bottom execute
+/// commands from memory too, the 3D blob's for the constants of each part.
+const GR3D_PSEQ_LOAD: u32 = 0;
+
+/// Whether a fragment sequencer command has an address in the next register.
+fn pseq_takes_addr(cmd: u32) -> bool {
+    match cmd >> 28 {
+        GR3D_PSEQ_FETCH => true,
+        GR3D_PSEQ_LOAD => cmd & 0xffff != 0,
+        _ => false,
+    }
+}
 /// The longest command list fetched that [`State::inline_fetch`] inlines.
 const GR3D_PSEQ_LIST_MAX: usize = 64;
 /// gr3d's register the blob writes after the sequencer's commands.
@@ -496,8 +508,7 @@ impl State<'_> {
         let word = self.job.words.len() as u32;
         let is_addr = is_addr_reg(self.class, reg)
             || self.class == CLASS_GR3D && self.pseq_addr.take() == Some(reg);
-        if self.class == CLASS_GR3D && GR3D_PSEQ_CMD.contains(&reg) && data >> 28 == GR3D_PSEQ_FETCH
-        {
+        if self.class == CLASS_GR3D && GR3D_PSEQ_CMD.contains(&reg) && pseq_takes_addr(data) {
             self.pseq_addr = Some(reg + 1);
         }
         let reloc = match reloc {
