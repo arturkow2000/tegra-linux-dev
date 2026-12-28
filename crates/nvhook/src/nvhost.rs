@@ -771,6 +771,11 @@ impl Channel {
             tl.queued(signal.point, args.value);
         }
         events::flush(class, submit.hdr.syncpt_id, args.value);
+        for r in &job.relocs {
+            if let Target::Handle(h) = &r.target {
+                h.used(submit.hdr.syncpt_id, args.value);
+            }
+        }
         state.last = Some((submit.hdr.syncpt_id, args.value));
         set_max(submit.hdr.syncpt_id, args.value);
         // TEMPORARY: NVHOOK_SYNC_SUBMIT=1 finishes every job before returning,

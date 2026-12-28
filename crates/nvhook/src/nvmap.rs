@@ -323,6 +323,8 @@ pub struct Handle {
     pin_addr: OnceLock<u32>,
     /// The layouts of the textures at offsets in it, see stream.rs.
     layouts: Mutex<BTreeMap<u32, Layout>>,
+    /// The ends of the last jobs that used it, by syncpoint.
+    busy: Mutex<BTreeMap<u32, u32>>,
 }
 
 impl Handle {
@@ -332,6 +334,27 @@ impl Handle {
 
     pub fn memory(&self) -> Option<&Memory> {
         self.memory.get()
+    }
+
+    /// A job that uses it ends when the syncpoint reaches the value.
+    pub fn used(&self, syncpt: u32, value: u32) {
+        self.busy.lock().unwrap().insert(syncpt, value);
+    }
+
+    /// Waits for the jobs that used it. The 3D blob reads back what it
+    /// rendered, through a mapping it makes after the job, without waiting
+    /// for the job when the syncpoint has passed the increments before the
+    /// draw; downstream must have waited somewhere we don't see.
+    // shortcut: waits at mappings and reads only; writes to memory in use
+    // are the blob's to order, as for its vertex rings
+    fn wait_idle(&self) {
+        let busy = std::mem::take(&mut *self.busy.lock().unwrap());
+        let Ok(tegra) = Tegra::get() else {
+            return;
+        };
+        for (syncpt, value) in busy {
+            let _ = tegra.syncpt_wait(syncpt, value, 2000);
+        }
     }
 
     /// Up to n words of the memory at an offset, through our mapping.
@@ -476,6 +499,7 @@ impl Nvmap {
             memory: memory.map(OnceLock::from).unwrap_or_default(),
             pin_addr: OnceLock::new(),
             layouts: Mutex::default(),
+            busy: Mutex::default(),
         });
         HANDLES.lock().unwrap().insert(h.id, Arc::downgrade(&h));
         let id = h.id;
@@ -585,6 +609,7 @@ impl Nvmap {
         let h = self.get(op.handle).ok_or(Errno::PERM)?;
         // L4T rejects unallocated handles first
         let mem = h.memory().ok_or(Errno::FAULT)?;
+        h.wait_idle();
         let (offset, length) = (op.offset as usize, op.length as usize);
         if offset % page_size() != 0 {
             return Err(Errno::FAULT);
@@ -626,6 +651,9 @@ impl Nvmap {
             .ok_or(Errno::INVAL)?;
         let h = self.get(op.handle).ok_or(Errno::PERM)?;
         let mem = h.memory().ok_or(Errno::INVAL)?;
+        if is_read {
+            h.wait_idle();
+        }
         if end > mem.gem.size() {
             return Err(Errno::INVAL);
         }
