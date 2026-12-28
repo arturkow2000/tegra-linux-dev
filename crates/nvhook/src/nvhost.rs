@@ -197,6 +197,17 @@ fn set_max(id: u32, value: u32) {
     MAXES.lock().unwrap().insert(id, value);
 }
 
+/// The values every syncpoint we incremented is queued to reach: once they
+/// are, the jobs queued so far are done.
+pub fn queued() -> Vec<(u32, u32)> {
+    MAXES
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(&id, &v)| (id, v))
+        .collect()
+}
+
 /// /sys/bus/nvhost/devices/host1x/syncpt/<id>/max, its value when opened.
 pub struct SyncptMax {
     text: Vec<u8>,

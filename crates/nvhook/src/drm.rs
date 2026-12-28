@@ -290,6 +290,7 @@ impl Tegra {
             tegra: self,
             handle,
             size,
+            private: true.into(),
         })
     }
 
@@ -489,6 +490,8 @@ pub struct Gem {
     tegra: &'static Tegra,
     handle: NonZeroU32,
     size: usize,
+    /// Ours alone: created here and never exported, so it may be reused.
+    private: std::sync::atomic::AtomicBool,
 }
 
 impl Gem {
@@ -500,11 +503,14 @@ impl Gem {
             tegra,
             handle,
             size,
+            private: false.into(),
         })
     }
 
     /// A dma-buf of it.
     pub fn export(&self) -> Result<OwnedFd, Errno> {
+        self.private
+            .store(false, std::sync::atomic::Ordering::Relaxed);
         let flags = (OFlags::CLOEXEC | OFlags::RDWR).bits();
         self.tegra
             .buffer_to_prime_fd(buffer::Handle::from(self.handle), flags)
@@ -513,6 +519,11 @@ impl Gem {
 
     pub fn handle(&self) -> u32 {
         self.handle.get()
+    }
+
+    /// Whether only we know it: created here and never exported.
+    pub fn is_private(&self) -> bool {
+        self.private.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn size(&self) -> usize {

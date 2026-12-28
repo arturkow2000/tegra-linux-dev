@@ -149,7 +149,8 @@ const PIN_BASE: u32 = 0x4000_0000;
 
 /// A handle's memory.
 pub struct Memory {
-    gem: Gem,
+    /// Taken by [`Drop`], see [`GemCache`].
+    gem: std::mem::ManuallyDrop<Gem>,
     heap: u32,
     align: u32,
     /// Our own mapping for NVMAP_IOC_READ and WRITE, made at the first use.
@@ -202,25 +203,72 @@ impl Memory {
     }
 
     fn cpu(&self) -> Result<&Mapping, Errno> {
-        self.cpu.get_or_try_init(|| {
-            let tegra = self.gem.tegra();
-            let offset = self.gem.mmap_offset()?;
-            // SAFETY: a new mapping, nothing else is at its address
-            let addr = unsafe {
-                mm::mmap(
-                    std::ptr::null_mut(),
-                    self.gem.size(),
-                    ProtFlags::READ | ProtFlags::WRITE,
-                    MapFlags::SHARED,
-                    tegra,
-                    offset,
-                )
-            }?;
-            Ok(Mapping {
-                addr: addr as usize,
-                len: self.gem.size(),
-            })
-        })
+        self.cpu.get_or_try_init(|| Mapping::new(&self.gem))
+    }
+}
+
+impl Drop for Memory {
+    fn drop(&mut self) {
+        // SAFETY: taken once, here, and not used after
+        let gem = unsafe { std::mem::ManuallyDrop::take(&mut self.gem) };
+        GemCache::put(gem, std::mem::take(&mut self.cpu));
+    }
+}
+
+/// Freed GEM objects of ours, to reuse for allocations of the same size:
+/// creating one is a CMA allocation, which costs about as much as a frame's
+/// worth of CPU when the blobs churn small buffers (vertices, indices).
+/// One is reused only once the jobs queued before it was freed are done, and
+/// cleared first, as a new one would be.
+struct GemCache;
+
+/// What the cache holds at most.
+const GEM_CACHE_BYTES: usize = 8 << 20;
+const GEM_CACHE_MAX_SIZE: usize = 1 << 20;
+
+struct Cached {
+    gem: Gem,
+    cpu: OnceLock<Mapping>,
+    /// The syncpoint values the jobs queued before it was freed end at.
+    queued: Vec<(u32, u32)>,
+}
+
+static GEM_CACHE: Mutex<Vec<Cached>> = Mutex::new(Vec::new());
+
+impl GemCache {
+    fn put(gem: Gem, cpu: OnceLock<Mapping>) {
+        if !gem.is_private() || gem.size() > GEM_CACHE_MAX_SIZE || blob_mapped(gem.handle()) {
+            return;
+        }
+        let queued = crate::nvhost::queued();
+        let mut cache = GEM_CACHE.lock().unwrap();
+        cache.push(Cached { gem, cpu, queued });
+        // the oldest go first
+        let mut total: usize = cache.iter().map(|c| c.gem.size()).sum();
+        while total > GEM_CACHE_BYTES {
+            total -= cache.remove(0).gem.size();
+        }
+    }
+
+    /// A free one of the size whose jobs are done, cleared.
+    fn take(size: usize) -> Option<(Gem, OnceLock<Mapping>)> {
+        let tegra = Tegra::get().ok()?;
+        let mut cache = GEM_CACHE.lock().unwrap();
+        let i = cache.iter().position(|c| {
+            c.gem.size() == size
+                && c.queued.iter().all(|&(id, value)| {
+                    // wrapping: reached once less than half the range ahead
+                    tegra
+                        .syncpt_read(id)
+                        .is_ok_and(|now| now.wrapping_sub(value) as i32 >= 0)
+                })
+        })?;
+        let c = cache.remove(i);
+        drop(cache);
+        let mapping = c.cpu.get_or_try_init(|| Mapping::new(&c.gem)).ok()?;
+        // SAFETY: our mapping of the whole object, no job uses it anymore
+        unsafe { std::ptr::write_bytes(mapping.addr as *mut u8, 0, mapping.len) };
+        Some((c.gem, c.cpu))
     }
 }
 
@@ -228,6 +276,27 @@ impl Memory {
 struct Mapping {
     addr: usize,
     len: usize,
+}
+
+impl Mapping {
+    /// Of a whole GEM object, read and write.
+    fn new(gem: &Gem) -> Result<Self, Errno> {
+        // SAFETY: a new mapping, nothing else is at its address
+        let addr = unsafe {
+            mm::mmap(
+                std::ptr::null_mut(),
+                gem.size(),
+                ProtFlags::READ | ProtFlags::WRITE,
+                MapFlags::SHARED,
+                gem.tegra(),
+                gem.mmap_offset()?,
+            )
+        }?;
+        Ok(Self {
+            addr: addr as usize,
+            len: gem.size(),
+        })
+    }
 }
 
 impl Drop for Mapping {
@@ -347,10 +416,17 @@ static RESERVATIONS: Mutex<BTreeMap<usize, (usize, ProtFlags)>> = Mutex::new(BTr
 
 /// Forgets the reservations within an unmapped range.
 pub fn munmapped(addr: usize, len: usize) {
-    RESERVATIONS
-        .lock()
-        .unwrap()
-        .retain(|&a, _| a < addr || a >= addr.saturating_add(len));
+    let outside = |&a: &usize| a < addr || a >= addr.saturating_add(len);
+    RESERVATIONS.lock().unwrap().retain(|a, _| outside(a));
+    BLOB_MAPS.lock().unwrap().retain(|a, _| outside(a));
+}
+
+/// The blobs' mappings of GEM objects, by address: the GEM handle. One
+/// still mapped isn't reused, see [`GemCache`].
+static BLOB_MAPS: Mutex<BTreeMap<usize, u32>> = Mutex::new(BTreeMap::new());
+
+fn blob_mapped(gem: u32) -> bool {
+    BLOB_MAPS.lock().unwrap().values().any(|&g| g == gem)
 }
 
 /// One per open file: its references to handles, counting duplicates.
@@ -419,7 +495,7 @@ impl Nvmap {
         }
         let size = rustix::fs::seek(fd, rustix::fs::SeekFrom::End(0))? as usize;
         let memory = Memory {
-            gem: Gem::from_handle(tegra, gem, size)?,
+            gem: std::mem::ManuallyDrop::new(Gem::from_handle(tegra, gem, size)?),
             heap: abi::HEAP_IOVMM,
             align: page_size() as u32,
             cpu: OnceLock::new(),
@@ -466,14 +542,17 @@ impl Nvmap {
             .ok_or(Errno::NOMEM)?;
         let h = self.get(op.handle).ok_or(Errno::INVAL)?;
         h.memory.get_or_try_init(|| {
-            let gem = Tegra::get()?.gem_create(h.alloc_size())?;
+            let (gem, cpu) = match GemCache::take(h.alloc_size()) {
+                Some(cached) => cached,
+                None => (Tegra::get()?.gem_create(h.alloc_size())?, OnceLock::new()),
+            };
             events::nvmap_alloc(h.id, h.size, gem.handle());
             // CMA aligns to the allocation's order, which covers sane alignments
             Ok::<_, Errno>(Memory {
-                gem,
+                gem: std::mem::ManuallyDrop::new(gem),
                 heap,
                 align: op.align.max(page_size() as u32),
-                cpu: OnceLock::new(),
+                cpu,
             })
         })?;
         Ok(0)
@@ -507,6 +586,7 @@ impl Nvmap {
                 gem_offset,
             )
         }?;
+        BLOB_MAPS.lock().unwrap().insert(addr, mem.gem.handle());
         Ok(0)
     }
 
