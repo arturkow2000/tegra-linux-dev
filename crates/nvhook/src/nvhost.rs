@@ -670,10 +670,16 @@ impl Channel {
             return Err(Errno::FAULT);
         };
         let gathers = Self::gathers(&submit)?;
+        let syncpt = submit.hdr.syncpt_id;
+        let start = match state.last {
+            Some((id, value)) if id == syncpt => value,
+            _ => self.tegra.syncpt_read(syncpt)?,
+        };
         let tr = Translator {
             class: self.engine.class(),
-            syncpt: submit.hdr.syncpt_id,
+            syncpt,
             base: self.engine.wait_base(),
+            start,
         };
         let job = tr
             .translate(
@@ -754,19 +760,60 @@ impl Channel {
             .as_ref()
             .filter(|_| submit.hdr.syncpt_id == self.syncpt)
             .map(|tl| tl.signal());
-        args.value = self
-            .tegra
-            .channel_submit(
-                self.context,
-                submit.hdr.syncpt_id,
-                submit.hdr.syncpt_incrs,
-                &bufs,
-                &cmds,
-                &job.words,
-                sync_in,
-                signal.as_slice(),
-            )
-            .inspect_err(|e| events::flush_error(class, -e.raw_os_error()))?;
+        // a job too big for one of the kernel goes as several in a row: the
+        // first waits for sync_in, the last signals
+        let total = submit.hdr.syncpt_incrs + job.incrs;
+        let parts = job.parts.len() + 1;
+        let (mut cmd0, mut word0, mut part_incrs) = (0, 0, 0);
+        for n in 0..parts {
+            let (cmd1, incrs) = match job.parts.get(n) {
+                Some(p) => (p.cmds, p.incrs),
+                None => (cmds.len(), total.saturating_sub(part_incrs)),
+            };
+            let word1 = word0
+                + job.cmds[cmd0..cmd1]
+                    .iter()
+                    .map(|c| match *c {
+                        Cmd::Gather(n) => n,
+                        _ => 0,
+                    })
+                    .sum::<u32>();
+            let part_bufs: Vec<_> = if parts == 1 {
+                bufs.clone()
+            } else {
+                bufs.iter()
+                    .filter(|b| (word0..word1).contains(&b.gather_offset_words))
+                    .map(|b| drm::abi::SubmitBuf {
+                        gather_offset_words: b.gather_offset_words - word0,
+                        ..*b
+                    })
+                    .collect()
+            };
+            let last = n + 1 == parts;
+            let done = self
+                .tegra
+                .channel_submit(
+                    self.context,
+                    submit.hdr.syncpt_id,
+                    incrs,
+                    &part_bufs,
+                    &cmds[cmd0..cmd1],
+                    &job.words[word0 as usize..word1 as usize],
+                    if n == 0 { sync_in } else { None },
+                    if last { signal.as_slice() } else { &[] },
+                )
+                .inspect_err(|e| events::flush_error(class, -e.raw_os_error()));
+            args.value = match done {
+                Ok(fence) => fence,
+                // the parts before queued: jobs start after them
+                Err(e) if n > 0 => {
+                    state.last = Some((submit.hdr.syncpt_id, args.value));
+                    return Err(e);
+                }
+                Err(e) => return Err(e),
+            };
+            (cmd0, word0, part_incrs) = (cmd1, word1, part_incrs + incrs);
+        }
         if let (Some(tl), Some(signal)) = (&self.timeline, signal) {
             tl.queued(signal.point, args.value);
         }

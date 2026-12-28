@@ -48,6 +48,8 @@ const GR3D_RT_PITCH_MASK: u32 = 0xffff;
 /// descriptors, two each: the second has the size, as is or, when bit 7 is
 /// clear, as log2 for mipmaps, the height's at bit 24
 const GR3D_TEX_ADDR: u32 = 0x710;
+/// gr3d's fragment constants.
+const GR3D_FP_CONST: u32 = 0x820;
 const GR3D_TEX_DESC: u32 = 0x720;
 const GR3D_TEX_NPOT: u32 = 1 << 7;
 const GR3D_TEX_LOG2_HEIGHT_SHIFT: u32 = 24;
@@ -77,6 +79,21 @@ const GR3D_PSEQ_LIST_MAX: usize = 64;
 const GR3D_PSEQ_END: u32 = 0x503;
 
 /// Whether words fetched by the fragment sequencer only set its commands.
+/// Whether gr3d's register holds state the engine shades with: programs,
+/// sequencer commands, constants and texture units, see
+/// [`State::drain_after_draw`].
+fn is_shading_state(reg: u32) -> bool {
+    matches!(
+        reg,
+        // vertex program upload
+        0x206 | 0x208
+        // fragment program uploads
+        | 0x541 | 0x601 | 0x604 | 0x701 | 0x801 | 0x804 | 0x806 | 0x901
+    ) || GR3D_PSEQ_CMD.contains(&reg)
+        || (GR3D_FP_CONST..GR3D_FP_CONST + 0x40).contains(&reg)
+        || (GR3D_TEX_ADDR..GR3D_TEX_DESC + 0x20).contains(&reg)
+}
+
 fn is_pseq_list(w: &[u32]) -> bool {
     let mut i = 0;
     while i < w.len() {
@@ -157,9 +174,24 @@ pub struct Job {
     pub cmds: Vec<Cmd>,
     pub relocs: Vec<Reloc>,
     pub repitch: Vec<Repitch>,
+    /// Increments of the job's syncpoint added to the blob's, see
+    /// [`State::drain_after_draw`].
+    pub incrs: u32,
     /// Descriptions of the draws, each followed by an increment of
     /// [`prof::syncpt`].
     pub draws: Vec<String>,
+    /// Where the job splits into jobs of the kernel, too big for one: all
+    /// but the last, see [`State::push_cmd`].
+    pub parts: Vec<Part>,
+}
+
+/// A job of the kernel that a [`Job`] starts with, or that follows the one
+/// before: its commands end at `cmds`, and it increments the job's syncpoint
+/// `incrs` times.
+#[derive(Debug, PartialEq)]
+pub struct Part {
+    pub cmds: usize,
+    pub incrs: u32,
 }
 
 /// The blobs' relocations of a gather by word: target, offset and shift.
@@ -177,6 +209,8 @@ pub struct Translator {
     /// The job's syncpoint and the wait base we told the blobs about.
     pub syncpt: u32,
     pub base: u32,
+    /// The value the job's syncpoint is at before the job.
+    pub start: u32,
 }
 
 impl Translator {
@@ -193,9 +227,21 @@ impl Translator {
             pseq_inlining: false,
             prof: (self.class == CLASS_GR3D).then(prof::syncpt).flatten(),
             draw: DrawState::default(),
+            drawn: false,
+            incrs: 0,
+            slots: 0,
+            part_incrs: 0,
         };
         for g in gathers {
             t.gather(g)?;
+        }
+        // the job ended where a part did
+        if t.job
+            .parts
+            .last()
+            .is_some_and(|p| p.cmds == t.job.cmds.len())
+        {
+            t.job.parts.pop();
         }
         Ok(t.job)
     }
@@ -235,7 +281,23 @@ struct State<'a> {
     /// The syncpoint to follow draws with increments of, see [`prof`].
     prof: Option<u32>,
     draw: DrawState,
+    /// Whether the engine may still be shading a draw, see
+    /// [`State::drain_after_draw`].
+    drawn: bool,
+    /// The blob's increments of the job's syncpoint so far.
+    incrs: u32,
+    /// The push buffer slots of the part's commands, see
+    /// [`State::push_cmd`].
+    slots: u32,
+    /// The increments of the job's syncpoint before the part.
+    part_incrs: u32,
 }
+
+/// How many slots of host1x's push buffer a job may take (511, less one),
+/// less what the kernel adds: serialization, wait base and class (3), a
+/// context switch (5) and padding (1). A kernel wait takes two, a gather
+/// one.
+const JOB_SLOTS: u32 = 510 - 3 - 5 - 1;
 
 /// What the next draw uses, for [`prof`].
 #[derive(Default)]
@@ -383,9 +445,58 @@ impl State<'_> {
     fn end_gather(&mut self) {
         let n = self.job.words.len() - self.start;
         if n > 0 {
-            self.job.cmds.push(Cmd::Gather(n as u32));
+            self.start = self.job.words.len();
+            self.push_cmd(Cmd::Gather(n as u32));
         }
         self.start = self.job.words.len();
+    }
+
+    /// The increments of the job's syncpoint so far, the blob's and ours.
+    fn all_incrs(&self) -> u32 {
+        self.incrs + self.job.incrs
+    }
+
+    /// Adds a command, a relative wait's value from the job's start. Splits
+    /// a 3D job that would not fit into host1x's push buffer: the 3D
+    /// engine's state stays (the kernel switches contexts, if another ran
+    /// in between). As the kernel counts a job done when its increments
+    /// are, each but the last part ends with one of the engine idle.
+    fn push_cmd(&mut self, cmd: Cmd) {
+        let cmd = match cmd {
+            Cmd::WaitRelative { syncpt, value } => match value.checked_sub(self.part_incrs) {
+                Some(v) if v > 0 => Cmd::WaitRelative { syncpt, value: v },
+                // for an earlier part
+                _ => Cmd::Wait {
+                    syncpt,
+                    value: self.tr.start.wrapping_add(value),
+                },
+            },
+            c => c,
+        };
+        self.slots += match cmd {
+            Cmd::Gather(_) => 1,
+            _ => 2,
+        };
+        self.job.cmds.push(cmd);
+        // room for a wait, the gather after it and the part's last
+        if self.tr.class != CLASS_GR3D || self.slots + 4 <= JOB_SLOTS {
+            return;
+        }
+        // nothing in a gather yet: the cmds hold all words
+        debug_assert_eq!(self.start, self.job.words.len());
+        // OP_DONE, in the engine's class, which the kernel's waits go back to
+        self.job
+            .words
+            .extend([0x2000_0001, 1 << 8 | self.tr.syncpt]);
+        self.job.incrs += 1;
+        self.start = self.job.words.len();
+        self.job.cmds.push(Cmd::Gather(2));
+        self.job.parts.push(Part {
+            cmds: self.job.cmds.len(),
+            incrs: self.all_incrs() - self.part_incrs,
+        });
+        self.part_incrs = self.all_incrs();
+        self.slots = 0;
     }
 
     fn gather(&mut self, g: &Gather) -> Result<(), Errno> {
@@ -435,6 +546,7 @@ impl State<'_> {
                         events::stream_imm_address(self.class, reg, word & 0xffff);
                         return Err(Errno::INVAL);
                     } else {
+                        self.count_incr(reg, word & 0xffff);
                         self.job.words.push(word);
                         if self.class == CLASS_GR3D {
                             self.mip
@@ -486,11 +598,17 @@ impl State<'_> {
                 }
                 self.mip.flush(&mut self.job.words);
             } else {
+                if self.class == CLASS_GR3D && regs.iter().any(|&r| is_shading_state(r)) {
+                    self.drain_after_draw();
+                }
                 self.job.words.push(word);
                 for (k, (&r, &data)) in regs.iter().zip(&w[i..]).enumerate() {
                     self.data(r, data, relocs.get(&(i + k)))?;
                 }
                 self.mip.flush(&mut self.job.words);
+            }
+            if self.class == CLASS_GR3D && regs.iter().any(|r| GR3D_DRAW.contains(r)) {
+                self.drawn = true;
             }
             i += regs.len();
             if !self.draw.regs.is_empty() {
@@ -498,6 +616,40 @@ impl State<'_> {
             }
         }
         Ok(())
+    }
+
+    /// Counts the blob's increments of the job's syncpoint, register 0 of
+    /// the engines' classes.
+    fn count_incr(&mut self, reg: u32, data: u32) {
+        if reg == 0 && self.class != CLASS_HOST1X && data & 0xff == self.tr.syncpt {
+            self.incrs += 1;
+        }
+    }
+
+    /// Before shading state changes after a draw, unless the blob waited
+    /// since: waits until the engine is done with the draw.
+    ///
+    /// The 3D engine applies programs, sequencer commands, constants and
+    /// texture bindings as they come, while the last fragments of the draw
+    /// before may still be shading: those then use the next draw's. The
+    /// blob waits for its own increment first, mostly, but not always: GTK's
+    /// icons and glyphs then had their last columns from the next texture.
+    fn drain_after_draw(&mut self) {
+        if !self.drawn {
+            return;
+        }
+        self.drawn = false;
+        // OP_DONE of the job's syncpoint, in the engine's class, and a wait
+        // for it, through the kernel as the blob's relative waits
+        self.job
+            .words
+            .extend([0x2000_0001, 1 << 8 | self.tr.syncpt]);
+        self.job.incrs += 1;
+        self.end_gather();
+        self.push_cmd(Cmd::WaitRelative {
+            syncpt: self.tr.syncpt,
+            value: self.all_incrs(),
+        });
     }
 
     /// Follows a draw with an increment of the profiling syncpoint, and
@@ -598,6 +750,9 @@ impl State<'_> {
             return Ok(false);
         }
         events::pseq_inline(h.id(), offset, n as u32);
+        // inlined, the sequencer's commands no longer wait for the draws
+        // before, as a fetch does
+        self.drain_after_draw();
         self.pseq_inlining = true;
         let r = self.words(&list, &Relocs::new());
         self.pseq_inlining = false;
@@ -612,6 +767,7 @@ impl State<'_> {
         reloc: Option<&(Arc<Handle>, u32, u32)>,
     ) -> Result<(), Errno> {
         let word = self.job.words.len() as u32;
+        self.count_incr(reg, data);
         let is_addr = is_addr_reg(self.class, reg)
             || self.class == CLASS_GR3D && self.pseq_addr.take() == Some(reg);
         if self.class == CLASS_GR3D && GR3D_PSEQ_CMD.contains(&reg) && pseq_takes_addr(data) {
@@ -675,21 +831,42 @@ impl State<'_> {
         Ok(())
     }
 
+    /// An absolute wait's value, counting our increments of the job's
+    /// syncpoint when it waits for one of the blob's in the job. Of the
+    /// bits in mask.
+    fn absolute(&mut self, syncpt: u32, value: u32, mask: u32) -> u32 {
+        let ahead = value.wrapping_sub(self.tr.start) & mask;
+        if syncpt == self.tr.syncpt && (1..=self.incrs).contains(&ahead) {
+            self.drawn = false;
+            value.wrapping_add(self.job.incrs) & mask
+        } else {
+            value
+        }
+    }
+
     /// A host1x class method, taken out of the stream.
     fn host1x(&mut self, reg: u32, data: u32) -> Result<(), Errno> {
         let syncpt = data >> 24;
         match reg {
-            HOST1X_WAIT_SYNCPT => self.job.cmds.push(Cmd::Wait {
-                syncpt,
-                value: data & 0xff_ffff,
-            }),
+            HOST1X_WAIT_SYNCPT => {
+                let value = self.absolute(syncpt, data & 0xff_ffff, 0xff_ffff);
+                self.push_cmd(Cmd::Wait { syncpt, value })
+            }
             HOST1X_WAIT_SYNCPT_BASE if (data >> 16) & 0xff == self.tr.base => {
                 match self.base.add(data & 0xffff) {
                     // relative waits are for the job's syncpoint only
                     Base::Relative(value) if syncpt == self.tr.syncpt => {
-                        self.job.cmds.push(Cmd::WaitRelative { syncpt, value })
+                        self.drawn = false;
+                        self.push_cmd(Cmd::WaitRelative {
+                            syncpt,
+                            // counting our increments before
+                            value: value.wrapping_add(self.job.incrs),
+                        })
                     }
-                    Base::Absolute(value) => self.job.cmds.push(Cmd::Wait { syncpt, value }),
+                    Base::Absolute(value) => {
+                        let value = self.absolute(syncpt, value, u32::MAX);
+                        self.push_cmd(Cmd::Wait { syncpt, value })
+                    }
                     Base::Relative(_) => {
                         events::stream_relative_wait(syncpt);
                         return Err(Errno::INVAL);
@@ -759,6 +936,7 @@ mod tests {
             class: CLASS_GR3D,
             syncpt: 2,
             base: 1,
+            start: 0,
         };
         let job = tr
             .translate(
@@ -811,6 +989,7 @@ mod tests {
             class: CLASS_GR3D,
             syncpt: 2,
             base: 1,
+            start: 0,
         };
         let job = tr
             .translate(
@@ -852,6 +1031,7 @@ mod tests {
             class: CLASS_GR3D,
             syncpt: 5,
             base: 1,
+            start: 0,
         };
         let job = tr
             .translate(
@@ -878,6 +1058,157 @@ mod tests {
         ));
     }
 
+    fn translate_gr3d(words: &[u32]) -> Job {
+        let tr = Translator {
+            class: CLASS_GR3D,
+            syncpt: 2,
+            base: 1,
+            start: 0,
+        };
+        tr.translate(
+            &[Gather {
+                words,
+                relocs: &BTreeMap::new(),
+            }],
+            &mut MipPitch::default(),
+        )
+        .unwrap()
+    }
+
+    /// A program upload after a draw waits for the draw to be done.
+    #[test]
+    fn drain_after_draw() {
+        let job = translate_gr3d(&[
+            0x0000_1800, // SETCLASS gr3d
+            0x1122_0002, // INCR draw
+            0xcc00_0000,
+            0x0050_0000,
+            0x1206_0001, // INCR vertex program upload
+            0x1234_5678,
+            0x1206_0001, // and more of it, not waiting again
+            0x1234_5678,
+        ]);
+        assert_eq!(
+            job.words,
+            [
+                0x1800,
+                0x1122_0002,
+                0xcc00_0000,
+                0x0050_0000,
+                0x2000_0001, // NONINCR INCR_SYNCPT
+                0x0000_0102, // op done, syncpoint 2
+                0x1206_0001,
+                0x1234_5678,
+                0x1206_0001,
+                0x1234_5678,
+            ]
+        );
+        assert!(matches!(
+            job.cmds[..],
+            [
+                Cmd::Gather(6),
+                Cmd::WaitRelative {
+                    syncpt: 2,
+                    value: 1
+                },
+                Cmd::Gather(4)
+            ]
+        ));
+        assert_eq!(job.incrs, 1);
+    }
+
+    /// A job with more waits than host1x's push buffer holds splits into
+    /// parts that do fit, each ending with an increment, their relative
+    /// waits from the part's start.
+    #[test]
+    fn split_job() {
+        let mut words = vec![0x0000_1800];
+        for _ in 0..200 {
+            // a draw, and a program upload that waits for it
+            words.extend([
+                0x1122_0002,
+                0xcc00_0000,
+                0x0050_0000,
+                0x1206_0001,
+                0x1234_5678,
+            ]);
+        }
+        let job = translate_gr3d(&words);
+        // all but the last part
+        assert_eq!(job.parts.len(), 1);
+        // the drains', and the parts' last
+        assert_eq!(job.incrs, 200 + job.parts.len() as u32);
+        let mut cmd0 = 0;
+        let mut incrs = 0;
+        let ends = job.parts.iter().map(|p| (p.cmds, Some(p.incrs)));
+        for (cmd1, part) in ends.chain([(job.cmds.len(), None)]) {
+            let cmds = &job.cmds[cmd0..cmd1];
+            let slots: u32 = cmds
+                .iter()
+                .map(|c| if let Cmd::Gather(_) = c { 1 } else { 2 })
+                .sum();
+            assert!(slots <= JOB_SLOTS);
+            // a wait for each increment of the part so far
+            let mut part_incrs = 0;
+            for c in cmds {
+                if let Cmd::WaitRelative { syncpt: 2, value } = *c {
+                    part_incrs += 1;
+                    assert_eq!(value, part_incrs);
+                }
+            }
+            if let Some(n) = part {
+                // and the last one's, which isn't waited for
+                assert_eq!(n, part_incrs + 1);
+                assert!(matches!(cmds.last(), Some(Cmd::Gather(2))));
+            }
+            incrs += part.unwrap_or(part_incrs);
+            cmd0 = cmd1;
+        }
+        assert_eq!(incrs, job.incrs);
+    }
+
+    /// No wait is added where the blob waits itself, and the blob's waits
+    /// count the increments added before.
+    #[test]
+    fn drain_and_blob_waits() {
+        let job = translate_gr3d(&[
+            0x0000_1800, // SETCLASS gr3d
+            0x1122_0002, // INCR draw
+            0xcc00_0000,
+            0x0050_0000,
+            0x1206_0001, // INCR vertex program upload: drained
+            0x1234_5678,
+            0x1122_0002, // INCR draw
+            0xcc00_0000,
+            0x0050_0000,
+            0x2000_0001, // NONINCR INCR_SYNCPT
+            0x0000_0202, // rd done, syncpoint 2: the blob's first
+            0x0000_0040, // SETCLASS host1x
+            0x2009_0001, // NONINCR WAIT_SYNCPT_BASE
+            0x0201_0001, // syncpoint 2, base 1, offset 1
+            0x0000_1800, // SETCLASS gr3d
+            0x1206_0001, // INCR vertex program upload: the blob waited
+            0x1234_5678,
+        ]);
+        assert!(matches!(
+            job.cmds[..],
+            [
+                Cmd::Gather(6),
+                Cmd::WaitRelative {
+                    syncpt: 2,
+                    value: 1
+                },
+                Cmd::Gather(_),
+                Cmd::WaitRelative {
+                    syncpt: 2,
+                    value: 2
+                },
+                Cmd::Gather(_)
+            ]
+        ));
+        assert_eq!(job.incrs, 1);
+    }
+
     #[test]
     fn unrelocated_address() {
         let words = [0x1100_0001, 0x1234_5000];
@@ -885,6 +1216,7 @@ mod tests {
             class: CLASS_GR3D,
             syncpt: 2,
             base: 1,
+            start: 0,
         };
         assert!(
             tr.translate(
