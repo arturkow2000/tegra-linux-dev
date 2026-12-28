@@ -334,6 +334,26 @@ impl Handle {
         self.memory.get()
     }
 
+    /// Up to n words of the memory at an offset, through our mapping.
+    pub fn words(&self, offset: u32, n: usize) -> Vec<u32> {
+        let Some(m) = self.cpu_map() else {
+            return Vec::new();
+        };
+        let n = n.min((m.len.saturating_sub(offset as usize)) / 4);
+        // SAFETY: within the mapping
+        (0..n)
+            .map(|i| unsafe {
+                ((m.addr + offset as usize) as *const u32)
+                    .add(i)
+                    .read_volatile()
+            })
+            .collect()
+    }
+
+    fn cpu_map(&self) -> Option<&Mapping> {
+        self.memory()?.cpu().ok()
+    }
+
     /// Marks the texture at the offset as mipmapped. Returns the pitch to
     /// lay it out again from, if it was rendered at another one before.
     pub fn mark_mipmapped(&self, offset: u32) -> Option<u32> {
@@ -368,17 +388,20 @@ impl Handle {
         (self.size as usize).next_multiple_of(page_size())
     }
 
-    /// What PIN_MULT returns. The real addresses are filled in by host1x
-    /// through the relocations of submits, which the firewall requires for
-    /// every address register, so the blobs get made-up unique ones.
-    // shortcut: fake addresses, if the blobs ever use them in command streams
-    // the firewall rejects the submit and NvRmMemGetAddress needs a real one
-    fn pin_addr(&self) -> u32 {
+    /// What PIN_MULT and PARAM_BASE return. The real addresses are filled
+    /// in by host1x through the relocations of submits, so the blobs get
+    /// made-up unique ones, which the stream translator turns back into
+    /// relocations through [`pinned`] where the blobs write them unrelocated.
+    fn pin_addr(self: &Arc<Self>) -> u32 {
         static NEXT: AtomicU32 = AtomicU32::new(PIN_BASE);
-        let size = self.alloc_size() as u32;
-        *self
-            .pin_addr
-            .get_or_init(|| NEXT.fetch_add(size, Ordering::Relaxed))
+        *self.pin_addr.get_or_init(|| {
+            let size = self.alloc_size() as u32;
+            let addr = NEXT.fetch_add(size, Ordering::Relaxed);
+            PINS.lock()
+                .unwrap()
+                .insert(addr, (size, Arc::downgrade(self)));
+            addr
+        })
     }
 }
 
@@ -625,8 +648,9 @@ impl Nvmap {
         op.result = match op.param {
             abi::PARAM_SIZE => h.size,
             abi::PARAM_ALIGNMENT => mem.map_or(0, |m| m.align),
-            // only valid while pinned downstream, and we have no address
-            abi::PARAM_BASE => u32::MAX,
+            // the 3D blob has the gr3d fragment sequencer fetch long
+            // programs from memory at it, see stream.rs
+            abi::PARAM_BASE => mem.map_or(u32::MAX, |_| h.pin_addr()),
             abi::PARAM_HEAP => mem.map_or(0, |m| m.heap),
             _ => return Err(Errno::INVAL),
         };

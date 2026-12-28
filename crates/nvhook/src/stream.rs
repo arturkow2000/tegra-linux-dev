@@ -50,6 +50,33 @@ const GR3D_TEX_ADDR: u32 = 0x710;
 const GR3D_TEX_DESC: u32 = 0x720;
 const GR3D_TEX_NPOT: u32 = 1 << 7;
 const GR3D_TEX_LOG2_HEIGHT_SHIFT: u32 = 24;
+/// gr3d's fragment sequencer commands, which it repeats as it shades. Those
+/// with 1 at the top nibble execute commands from memory, a number at the
+/// bottom, at the address in the next register, like a gather: the 3D blob
+/// has them for programs too long to upload inline, to upload them a part at
+/// a time, and sets them through such a fetch of a list of them, with the
+/// addresses as NVMAP_IOC_PARAM gave them, unrelocated, also in the list.
+const GR3D_PSEQ_CMD: std::ops::Range<u32> = 0x520..0x540;
+const GR3D_PSEQ_FETCH: u32 = 1;
+/// The longest command list fetched that [`State::inline_fetch`] inlines.
+const GR3D_PSEQ_LIST_MAX: usize = 64;
+/// gr3d's register the blob writes after the sequencer's commands.
+const GR3D_PSEQ_END: u32 = 0x503;
+
+/// Whether words fetched by the fragment sequencer only set its commands.
+fn is_pseq_list(w: &[u32]) -> bool {
+    let mut i = 0;
+    while i < w.len() {
+        let (op, reg, n) = (w[i] >> 28, (w[i] >> 16) & 0xfff, w[i] & 0xffff);
+        let ok = |r: u32| GR3D_PSEQ_CMD.contains(&r) || r == GR3D_PSEQ_END;
+        i += 1 + match op {
+            1 if (reg..reg + n).all(ok) => n as usize,
+            2 if ok(reg) => n as usize,
+            _ => return false,
+        };
+    }
+    i == w.len()
+}
 
 /// The address registers of a class, as Tegra DRM's gr2d.c and gr3d.c know.
 fn is_addr_reg(class: u32, reg: u32) -> bool {
@@ -146,6 +173,8 @@ impl Translator {
             base: Base::Relative(0),
             tr: self,
             mip,
+            pseq_addr: None,
+            pseq_inlining: false,
         };
         for g in gathers {
             t.gather(g)?;
@@ -180,6 +209,11 @@ struct State<'a> {
     base: Base,
     tr: &'a Translator,
     mip: &'a mut MipPitch,
+    /// The register of a fragment program fetch's address, see
+    /// [`GR3D_PSEQ_CMD`].
+    pseq_addr: Option<u32>,
+    /// In a command list inlined, see [`State::inline_fetch`].
+    pseq_inlining: bool,
 }
 
 /// Mipmapped textures are laid out with every level a power of two wide
@@ -314,7 +348,14 @@ impl State<'_> {
     }
 
     fn gather(&mut self, g: &Gather) -> Result<(), Errno> {
-        let w = g.words;
+        self.words(g.words, g.relocs)?;
+        // a gather of the job holds at most 16383 words, as do the blobs'
+        self.end_gather();
+        Ok(())
+    }
+
+    /// The words of a gather, or of a command list it fetches.
+    fn words(&mut self, w: &[u32], relocs: &Relocs) -> Result<(), Errno> {
         let mut i = 0;
         while i < w.len() {
             let word = w[i];
@@ -377,18 +418,72 @@ impl State<'_> {
                 for (r, &data) in regs.iter().zip(&w[i..]) {
                     self.host1x(*r, data)?;
                 }
+            } else if self.class == CLASS_GR3D
+                && op == 1
+                && regs
+                    .iter()
+                    .zip(&w[i..])
+                    .any(|(r, d)| GR3D_PSEQ_CMD.contains(r) && d >> 28 == GR3D_PSEQ_FETCH)
+            {
+                // a register at a time, for fetches of command lists to go
+                let mut k = 0;
+                while k < regs.len() {
+                    let (r, data) = (regs[k], w[i + k]);
+                    if k + 1 < regs.len()
+                        && self.inline_fetch(r, data, w[i + k + 1], relocs.get(&(i + k + 1)))?
+                    {
+                        k += 2;
+                        continue;
+                    }
+                    self.job.words.push(0x1000_0001 | r << 16);
+                    self.data(r, data, relocs.get(&(i + k)))?;
+                    k += 1;
+                }
+                self.mip.flush(&mut self.job.words);
             } else {
                 self.job.words.push(word);
                 for (k, (&r, &data)) in regs.iter().zip(&w[i..]).enumerate() {
-                    self.data(r, data, g.relocs.get(&(i + k)))?;
+                    self.data(r, data, relocs.get(&(i + k)))?;
                 }
                 self.mip.flush(&mut self.job.words);
             }
             i += regs.len();
         }
-        // a gather of the job holds at most 16383 words, as do the blobs'
-        self.end_gather();
         Ok(())
+    }
+
+    /// For a fragment sequencer fetch of a command list, which sets the
+    /// sequencer's commands from memory, the list in its place: the
+    /// addresses of the program fetches in it, which the sequencer repeats,
+    /// are then in the job, where host1x relocates them.
+    fn inline_fetch(
+        &mut self,
+        reg: u32,
+        cmd: u32,
+        addr: u32,
+        reloc: Option<&(Arc<Handle>, u32, u32)>,
+    ) -> Result<bool, Errno> {
+        if self.pseq_inlining || !GR3D_PSEQ_CMD.contains(&reg) || cmd >> 28 != GR3D_PSEQ_FETCH {
+            return Ok(false);
+        }
+        let n = (cmd & 0xffff) as usize;
+        let target = match reloc {
+            Some((h, offset, 0)) => Some((h.clone(), *offset)),
+            Some(_) => None,
+            None => nvmap::pinned(addr),
+        };
+        let Some((h, offset)) = target.filter(|_| n <= GR3D_PSEQ_LIST_MAX) else {
+            return Ok(false);
+        };
+        let list = h.words(offset, n);
+        if list.len() != n || !is_pseq_list(&list) {
+            return Ok(false);
+        }
+        events::pseq_inline(h.id(), offset, n as u32);
+        self.pseq_inlining = true;
+        let r = self.words(&list, &Relocs::new());
+        self.pseq_inlining = false;
+        r.map(|()| true)
     }
 
     /// A data word of a register of the engine.
@@ -399,6 +494,12 @@ impl State<'_> {
         reloc: Option<&(Arc<Handle>, u32, u32)>,
     ) -> Result<(), Errno> {
         let word = self.job.words.len() as u32;
+        let is_addr = is_addr_reg(self.class, reg)
+            || self.class == CLASS_GR3D && self.pseq_addr.take() == Some(reg);
+        if self.class == CLASS_GR3D && GR3D_PSEQ_CMD.contains(&reg) && data >> 28 == GR3D_PSEQ_FETCH
+        {
+            self.pseq_addr = Some(reg + 1);
+        }
         let reloc = match reloc {
             Some((h, offset, shift)) => Some({
                 // TEMPORARY: debugging memory corruption
@@ -411,7 +512,7 @@ impl State<'_> {
                     word,
                 }
             }),
-            None if !is_addr_reg(self.class, reg) => None,
+            None if !is_addr => None,
             None if data == 0 => Some(Reloc {
                 target: Target::Scratch,
                 offset: 0,
@@ -485,6 +586,30 @@ impl State<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The 3D blob's list of fragment sequencer commands for a program of
+    /// 64 and 16 instructions, as it fetches it, and a program part.
+    #[test]
+    fn pseq_list() {
+        let list = [
+            0x1520_000a,
+            0x1000_032a,
+            0x4001_0010,
+            0x2000_2040,
+            0,
+            0x1000_0100,
+            0x4001_0cc8,
+            0x2000_4010,
+            0,
+            0x4000_001c,
+            0,
+            0x1503_0001,
+            0,
+        ];
+        assert!(is_pseq_list(&list));
+        assert!(!is_pseq_list(&list[..12]));
+        assert!(!is_pseq_list(&[0x1e22_0001, 0, 0x1603_0001, 0]));
+    }
 
     /// The end of the blob's 3D context setup: a syncpoint increment once
     /// done, a wait for it through the base in host1x class, and back.

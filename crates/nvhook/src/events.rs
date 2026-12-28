@@ -144,6 +144,9 @@ events! {
     stream_overrun(word: u32);
     /// A command stream writes an address of no handle to a register.
     stream_address(class: u32, reg: u32, address: u32);
+    /// A gr3d fragment sequencer fetch of a command list, of n words at a
+    /// handle's offset, inlined into the job.
+    pseq_inline(handle: u32, offset: u32, n: u32);
     /// A command stream waits relative to its job for another syncpoint.
     stream_relative_wait(syncpt: u32);
     /// A command stream has a host1x class method we can't translate.
