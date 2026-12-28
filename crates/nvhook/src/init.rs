@@ -13,7 +13,7 @@ use core::{
     mem::size_of,
     ops::Range,
     slice,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 use ctor::ctor;
@@ -68,7 +68,30 @@ pub static NVRM_GRAPHICS_OPENED: AtomicBool = AtomicBool::new(false);
 
 /// A library the blobs load themselves may bring in libnvrm.
 unsafe extern "C" fn hooked_dlopen(path: *const c_char, flags: c_int) -> *mut c_void {
-    let h = unsafe { libc::dlopen(path, flags) };
+    // libc's dlopen(), not one preloaded: apitrace's egltrace.so hands its
+    // own handle to dlopen("libGLESv2.so.2") from anyone but libEGL, and
+    // the blob's libEGL loads it through us
+    type Dlopen = unsafe extern "C" fn(*const c_char, c_int) -> *mut c_void;
+    static LIBC_DLOPEN: AtomicUsize = AtomicUsize::new(0);
+    let mut next = LIBC_DLOPEN.load(Ordering::Relaxed);
+    if next == 0 {
+        // by version: a wrapper's is unversioned
+        for version in [c"GLIBC_2.34", c"GLIBC_2.4"] {
+            next = unsafe {
+                libc::dlvsym(libc::RTLD_DEFAULT, c"dlopen".as_ptr(), version.as_ptr())
+            } as usize;
+            if next != 0 {
+                break;
+            }
+        }
+        if next == 0 {
+            next = libc::dlopen as *const () as usize;
+        }
+        LIBC_DLOPEN.store(next, Ordering::Relaxed);
+    }
+    // SAFETY: dlopen's own type
+    let dlopen = unsafe { core::mem::transmute::<usize, Dlopen>(next) };
+    let h = unsafe { dlopen(path, flags) };
     install(true);
     h
 }

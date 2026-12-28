@@ -1111,8 +1111,12 @@ EXPORT __eglMustCastToProperFunctionPointerType eglGetProcAddress(const char *na
 	proxy_error = EGL_SUCCESS;
 	if (!name)
 		return NULL;
-	/* the proxy's own handle, which looks only at it and its dependencies */
-	if (!self && dladdr((void *)eglGetProcAddress, &info))
+	/*
+	 * The proxy's own handle, which looks only at it and its dependencies.
+	 * Found by a static function: a preloaded wrapper, such as apitrace's
+	 * egltrace.so, interposes eglGetProcAddress itself.
+	 */
+	if (!self && dladdr((void *)real_sym, &info))
 		self = dlopen(info.dli_fname, RTLD_NOW | RTLD_NOLOAD);
 	if (self && !strncmp(name, "egl", 3)) {
 		own = dlsym(self, name);
