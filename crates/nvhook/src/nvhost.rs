@@ -495,15 +495,17 @@ impl Channel {
     /// The scratch buffer's mapping.
     ///
     /// The blobs write address 0 for buffers they don't use, which the
-    /// firewall rejects. Their address registers point here instead, but the
-    /// engine doesn't know a buffer's size: if it writes such a buffer after
-    /// all, e.g. a render target the blobs left at 0, it writes a whole
-    /// surface, which must not overflow into other memory. It's sized for the
-    /// largest one: 2048x2048 at 4 bytes per pixel.
-    // shortcut: unverified, which writes and how large; a firewall that
-    // accepts 0 for unused buffers would need no scratch buffer at all
+    /// firewall rejects, and which would be physical address 0 without it,
+    /// where the kernel's page tables are. Their address registers point at a
+    /// page of its own instead. The engine doesn't know a buffer's size: if
+    /// it writes such a buffer after all, e.g. a render target the blobs left
+    /// at 0, it overruns the page into the memory after it, like any
+    /// unchecked command stream can.
+    // shortcut: unverified, which writes and how large; a 2048x2048 render
+    // target at 4 bytes per pixel would need 16 MiB, too much contiguous
+    // memory for every channel
     fn scratch(&self) -> Result<u32, Errno> {
-        const SCRATCH_SIZE: usize = 2048 * 2048 * 4;
+        const SCRATCH_SIZE: usize = 4096;
         let (_, mapping) = self.scratch.get_or_try_init(|| {
             let gem = self.tegra.gem_create(SCRATCH_SIZE)?;
             let mapping = self.tegra.channel_map(self.context, gem.handle())?;
