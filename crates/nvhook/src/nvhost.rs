@@ -193,6 +193,13 @@ const CHANNEL_SET_PRIORITY: Opcode = opcode::write::<abi::SetPriority>(MAGIC, 13
 /// by the CPU for client managed ones. Downstream exposed it in sysfs.
 static MAXES: Mutex<BTreeMap<u32, u32>> = Mutex::new(BTreeMap::new());
 
+/// Whether a relocation's offset, signed, doesn't start past the end of
+/// its buffer of `size` bytes. A negative one can't be checked: how far
+/// the engine fetches from the base depends on the draw.
+fn reloc_in_bounds(offset: u32, size: usize) -> bool {
+    (offset as i32) < 0 || (offset as usize) < size
+}
+
 fn set_max(id: u32, value: u32) {
     MAXES.lock().unwrap().insert(id, value);
 }
@@ -620,9 +627,14 @@ impl Channel {
             let word = ((r.cmdbuf_offset - c.offset) / 4) as usize;
             let shift = submit.shifts.get(i).map_or(0, |s| s.shift);
             let target = handle(r.target)?;
-            // TEMPORARY: neither the firewall nor host1x checks it
+            // TEMPORARY: neither the firewall nor host1x checks it.
+            // The offset is signed: for glDrawArrays(first, ...) the blob
+            // copies only the vertices drawn and moves an attribute's base
+            // back by first * stride, which can put it before the buffer.
+            // The engine fetches from first on, so only refuse a base past
+            // the end. host1x adds it with 32-bit wraparound.
             let size = target.memory().unwrap().gem().size();
-            if r.target_offset as usize >= size {
+            if !reloc_in_bounds(r.target_offset, size) {
                 events::reloc_bounds(r.target, r.target_offset, size as u32);
                 return Err(Errno::INVAL);
             }
@@ -907,6 +919,16 @@ impl Device for Channel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reloc_bounds() {
+        // glDrawArrays(first = 24) with 16-byte vertices at a ring's start
+        assert!(reloc_in_bounds(-384i32 as u32, 0xc000));
+        assert!(reloc_in_bounds(0, 0xc000));
+        assert!(reloc_in_bounds(0xbffc, 0xc000));
+        assert!(!reloc_in_bounds(0xc000, 0xc000));
+        assert!(!reloc_in_bounds(0x7fff_ffff, 0xc000));
+    }
 
     /// The values the blobs use, from the C header.
     #[test]
