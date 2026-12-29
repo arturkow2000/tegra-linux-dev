@@ -296,15 +296,40 @@ FORWARD(EGLDisplay, eglGetCurrentDisplay, (void), ())
 
 FORWARD(EGLBoolean, eglWaitGL, (void), ())
 FORWARD(EGLBoolean, eglWaitNative, (EGLint engine), (engine))
+/*
+ * The blob deadlocks when eglCreateContext() runs while another thread is in
+ * eglSwapBuffers(): the swap takes a global lock and then the share group's,
+ * the creation the share group's and then the global one. Plasma's threaded
+ * render loop hits it when a popup appears during the panel's animation.
+ * Swaps may still run together; making or destroying a context waits for
+ * them. Writers are preferred, so steady swapping cannot starve them.
+ */
+static pthread_rwlock_t swap_lock;
+
+static void __attribute__((constructor)) init_swap_lock(void)
+{
+	pthread_rwlockattr_t attr;
+
+	pthread_rwlockattr_init(&attr);
+	pthread_rwlockattr_setkind_np(&attr,
+		PTHREAD_RWLOCK_PREFER_WRITER_NONRECURSIVE_NP);
+	pthread_rwlock_init(&swap_lock, &attr);
+	pthread_rwlockattr_destroy(&attr);
+}
+
 EXPORT EGLBoolean eglSwapBuffers(EGLDisplay dpy, EGLSurface surface)
 {
 	static EGLBoolean (*fn)(EGLDisplay, EGLSurface);
+	EGLBoolean ret;
 
 	if (!fn)
 		fn = real_sym("eglSwapBuffers");
 	proxy_error = EGL_SUCCESS;
 	swapping_interval = get_interval(surface);
-	return fn(dpy, surface);
+	pthread_rwlock_rdlock(&swap_lock);
+	ret = fn(dpy, surface);
+	pthread_rwlock_unlock(&swap_lock);
+	return ret;
 }
 FORWARD(EGLBoolean, eglCopyBuffers, (EGLDisplay dpy, EGLSurface surface,
 	EGLNativePixmapType target), (dpy, surface, target))
@@ -590,7 +615,9 @@ EXPORT EGLContext eglCreateContext(EGLDisplay dpy, EGLConfig config,
 	}
 
 	proxy_error = EGL_SUCCESS;
+	pthread_rwlock_wrlock(&swap_lock);
 	ctx = fn(dpy, config, share, attribs);
+	pthread_rwlock_unlock(&swap_lock);
 	if (ctx != EGL_NO_CONTEXT && no_config) {
 		int i;
 
@@ -617,7 +644,9 @@ EXPORT EGLBoolean eglDestroyContext(EGLDisplay dpy, EGLContext ctx)
 	if (!destroy_surface)
 		destroy_surface = real_sym("eglDestroySurface");
 	proxy_error = EGL_SUCCESS;
+	pthread_rwlock_wrlock(&swap_lock);
 	ret = fn(dpy, ctx);
+	pthread_rwlock_unlock(&swap_lock);
 	if (!ret)
 		return ret;
 	pthread_mutex_lock(&lock);
