@@ -315,8 +315,25 @@ impl Drop for Mapping {
 enum Layout {
     /// Rendered at this pitch, not a power of two.
     Tight(u32),
-    /// Sampled as mipmapped, every level a power of two wide.
-    Mipmapped,
+    /// Sampled as mipmapped, every level a power of two wide, the base level
+    /// this many pixels.
+    Mipmapped(u32),
+}
+
+/// Whether a render target of this pitch in bytes can be the base level of
+/// a mip chain this many pixels wide (a power of two): its width rounds up
+/// to the chain's. The blob reuses memory for other textures and render
+/// targets, which nvhook doesn't see, so a layout it remembers can be
+/// another texture's: one that doesn't fit is stale.
+// shortcut: a stale one that happens to fit is still taken for the same
+// texture
+pub fn fits_mip_chain(pitch: u32, width: u32) -> bool {
+    let to = pitch.next_power_of_two();
+    if width == 0 || !to.is_multiple_of(width) {
+        return false;
+    }
+    let bpp = to / width;
+    bpp.is_power_of_two() && bpp <= 16 && pitch.is_multiple_of(bpp) && pitch / bpp > width / 2
 }
 
 pub struct Handle {
@@ -381,34 +398,44 @@ impl Handle {
         self.memory()?.cpu().ok()
     }
 
-    /// Marks the texture at the offset as mipmapped. Returns the pitch to
-    /// lay it out again from, if it was rendered at another one before.
-    pub fn mark_mipmapped(&self, offset: u32) -> Option<u32> {
+    /// Marks the texture at the offset as mipmapped, with a base level this
+    /// many pixels wide. Returns the pitch it was rendered at before, if
+    /// that wasn't a power of two.
+    pub fn mark_mipmapped(&self, offset: u32, width: u32) -> Option<u32> {
         match self
             .layouts
             .lock()
             .unwrap()
-            .insert(offset, Layout::Mipmapped)
+            .insert(offset, Layout::Mipmapped(width))
         {
             Some(Layout::Tight(pitch)) => Some(pitch),
             _ => None,
         }
     }
 
-    pub fn is_mipmapped(&self, offset: u32) -> bool {
-        self.layouts.lock().unwrap().get(&offset) == Some(&Layout::Mipmapped)
+    /// The base level's width of the mipmapped texture at the offset.
+    pub fn mip_width(&self, offset: u32) -> Option<u32> {
+        match self.layouts.lock().unwrap().get(&offset) {
+            Some(Layout::Mipmapped(width)) => Some(*width),
+            _ => None,
+        }
     }
 
-    /// A render target at the offset with that pitch, unless it's mipmapped.
-    pub fn rendered(&self, offset: u32, pitch: u32) {
+    /// A render target at the offset with that pitch. Unless it fits the
+    /// mipmapped texture there, that one is gone: returns its width then.
+    pub fn rendered(&self, offset: u32, pitch: u32) -> Option<u32> {
         let mut layouts = self.layouts.lock().unwrap();
-        if layouts.get(&offset) != Some(&Layout::Mipmapped) {
-            if pitch.is_power_of_two() {
-                layouts.remove(&offset);
-            } else {
-                layouts.insert(offset, Layout::Tight(pitch));
-            }
+        let stale = match layouts.get(&offset) {
+            Some(Layout::Mipmapped(width)) if fits_mip_chain(pitch, *width) => return None,
+            Some(Layout::Mipmapped(width)) => Some(*width),
+            _ => None,
+        };
+        if pitch.is_power_of_two() {
+            layouts.remove(&offset);
+        } else {
+            layouts.insert(offset, Layout::Tight(pitch));
         }
+        stale
     }
 
     fn alloc_size(&self) -> usize {
@@ -1007,5 +1034,19 @@ mod tests {
         assert_eq!(FREE, 0x4e04);
         assert_eq!(MMAP, 0xc0144e05);
         assert_eq!(GET_ID, 0xc0084e0d);
+    }
+
+    #[test]
+    fn mip_chain_fit() {
+        // a 300 pixel RGBA layer, mipmapped 512 wide
+        assert!(fits_mip_chain(1200, 512));
+        // already a power of two
+        assert!(fits_mip_chain(2048, 512));
+        // a 1280 pixel RGBA render target, then a 64 pixel glyph texture
+        assert!(!fits_mip_chain(5120, 64));
+        // a render target narrower than half the chain
+        assert!(!fits_mip_chain(100, 512));
+        assert!(!fits_mip_chain(0, 512));
+        assert!(!fits_mip_chain(1200, 0));
     }
 }

@@ -46,13 +46,15 @@ const GR3D_RT_PITCH_SHIFT: u32 = 8;
 const GR3D_RT_PITCH_MASK: u32 = 0xffff;
 /// gr3d's texture units' addresses, one register each of 16, and
 /// descriptors, two each: the second has the size, as is or, when bit 7 is
-/// clear, as log2 for mipmaps, the height's at bit 24
+/// clear, as log2 for mipmaps, the height's at bit 24 and the width's at
+/// bit 28
 const GR3D_TEX_ADDR: u32 = 0x710;
 /// gr3d's fragment constants.
 const GR3D_FP_CONST: u32 = 0x820;
 const GR3D_TEX_DESC: u32 = 0x720;
 const GR3D_TEX_NPOT: u32 = 1 << 7;
 const GR3D_TEX_LOG2_HEIGHT_SHIFT: u32 = 24;
+const GR3D_TEX_LOG2_WIDTH_SHIFT: u32 = 28;
 /// gr3d's fragment sequencer commands, which it repeats as it shades. Those
 /// with 1 at the top nibble execute commands from memory, a number at the
 /// bottom, at the address in the next register, like a gather: the 3D blob
@@ -357,8 +359,9 @@ impl MipPitch {
         let Some(h) = h.upgrade() else {
             return blob;
         };
-        if !h.is_mipmapped(*offset) {
-            return blob;
+        match h.mip_width(*offset) {
+            Some(width) if nvmap::fits_mip_chain(pitch, width) => {}
+            _ => return blob,
         }
         let fixed = pitch.next_power_of_two();
         if pitch == 0 || fixed == pitch || fixed > GR3D_RT_PITCH_MASK {
@@ -397,7 +400,9 @@ impl MipPitch {
                 // the blob writes the parameters first
                 if let Some((h, offset)) = addr {
                     let pitch = (self.rt_blob[n] >> GR3D_RT_PITCH_SHIFT) & GR3D_RT_PITCH_MASK;
-                    h.rendered(offset, pitch);
+                    if let Some(width) = h.rendered(offset, pitch) {
+                        events::mip_stale(h.id(), offset, pitch, width);
+                    }
                 }
                 let params = self.params(n);
                 if params != self.rt_engine[n] {
@@ -409,11 +414,17 @@ impl MipPitch {
             }
             _ if (GR3D_TEX_ADDR..GR3D_TEX_ADDR + 16).contains(&reg) => {
                 let size = self.tex_size[n];
+                let width = 1 << (size >> GR3D_TEX_LOG2_WIDTH_SHIFT & 0xf);
                 if let Some((h, offset)) = addr
                     && size != 0
                     && size & GR3D_TEX_NPOT == 0
-                    && let Some(from) = h.mark_mipmapped(offset)
+                    && let Some(from) = h.mark_mipmapped(offset, width)
                 {
+                    if !nvmap::fits_mip_chain(from, width) {
+                        // another texture's render target was there
+                        events::mip_stale(h.id(), offset, from, width);
+                        return data;
+                    }
                     let to = from.next_power_of_two();
                     let rows = 1 << (size >> GR3D_TEX_LOG2_HEIGHT_SHIFT & 0xf);
                     events::mip_repitch(h.id(), offset, from, to, rows);

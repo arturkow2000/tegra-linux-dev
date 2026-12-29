@@ -189,6 +189,10 @@ events! {
     /// The base level of a mipmapped texture, rendered at its tight pitch
     /// before the blob sampled it as mipmapped, laid out again.
     mip_repitch(handle: u32, offset: u32, from: u32, to: u32, rows: u32);
+    /// A layout remembered at a texture's address doesn't fit what's there
+    /// now, a render target of that pitch or a mipmapped texture of that
+    /// width: the blob reused the memory, it's forgotten.
+    mip_stale(handle: u32, offset: u32, pitch: u32, width: u32);
     /// Laying out a mipmapped texture again failed.
     mip_repitch_error(handle: u32, error: s32);
     /// A job queued, ending at fence.
