@@ -614,6 +614,23 @@ pub fn keep_mapping(addr: usize, len: usize) -> bool {
     IdleMaps::keep(addr, len)
 }
 
+/// A handle without memory, for tests of the translation.
+#[cfg(test)]
+pub fn test_handle(size: u32) -> Arc<Handle> {
+    let n = Nvmap::default();
+    let id = n.new_handle(size, None);
+    n.get(id).unwrap()
+}
+
+/// Makes the made-up pin addresses from `start` on, `size` bytes, point into
+/// a handle, for tests of the translation.
+#[cfg(test)]
+pub fn test_pin(start: u32, size: u32, h: &Arc<Handle>) {
+    PINS.lock()
+        .unwrap()
+        .insert(start, (size, Arc::downgrade(h)));
+}
+
 /// One per open file: its references to handles, counting duplicates.
 #[derive(Default)]
 pub struct Nvmap {

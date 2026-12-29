@@ -904,6 +904,139 @@ impl State<'_> {
 mod tests {
     use super::*;
 
+    /// NVHOOK_BENCH=DIR: translates the blobs' gathers dumped there (the
+    /// *-rawN-CLASS.txt of NVHOOK_DUMP_DIR) NVHOOK_BENCH_ROUNDS times, and
+    /// prints the time and a hash of the jobs, which a change of speed only
+    /// must leave alone. Handles have no memory.
+    #[test]
+    #[ignore]
+    fn bench() {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let Some(dir) = std::env::var_os("NVHOOK_BENCH") else {
+            return;
+        };
+        let rounds: usize = std::env::var("NVHOOK_BENCH_ROUNDS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(5);
+        let mut names: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.to_string_lossy().contains("-raw"))
+            .collect();
+        names.sort();
+        let mut handles: BTreeMap<u32, Arc<Handle>> = BTreeMap::new();
+        // unrelocated addresses are made-up pin addresses, of any handle
+        let pinned = nvmap::test_handle(1 << 20);
+        nvmap::test_pin(0x4000_0000, 0x4000_0000, &pinned);
+        // per submit: class, and the gathers' words and relocations
+        type Submit = (u32, Vec<(Vec<u32>, Relocs)>);
+        let submits: Vec<Submit> = names
+            .iter()
+            .map(|p| {
+                let name = p.file_stem().unwrap().to_string_lossy().into_owned();
+                let class = u32::from_str_radix(name.rsplit('-').next().unwrap(), 16).unwrap();
+                let mut gathers: Vec<(Vec<u32>, Relocs)> = Vec::new();
+                for line in std::fs::read_to_string(p).unwrap().lines() {
+                    if line.starts_with('#') {
+                        gathers.push(Default::default());
+                        continue;
+                    }
+                    let (w, r) = gathers.last_mut().unwrap();
+                    let (word, reloc) = line
+                        .split_once('@')
+                        .map_or((line, None), |(a, b)| (a, Some(b)));
+                    if let Some(r2) = reloc {
+                        let (h, o) = r2.split_once('+').unwrap();
+                        let id: u32 = h.parse().unwrap();
+                        let o = u32::from_str_radix(o.trim_start_matches("0x"), 16).unwrap();
+                        let h = handles
+                            .entry(id)
+                            .or_insert_with(|| nvmap::test_handle(1 << 20));
+                        r.insert(w.len(), (h.clone(), o, 0));
+                    }
+                    w.push(u32::from_str_radix(word, 16).unwrap());
+                }
+                (class, gathers)
+            })
+            .collect();
+        // the job's syncpoint and wait base, from the blob's first wait on
+        // the base: host1x's WAIT_SYNCPT_BASE, of one word
+        let ids: Vec<(u32, u32)> = submits
+            .iter()
+            .map(|(_, g)| {
+                let w: Vec<u32> = g.iter().flat_map(|(w, _)| w.iter().copied()).collect();
+                w.windows(2)
+                    .find(|p| p[0] & 0x0fff_ffff == 0x0009_0001 && matches!(p[0] >> 28, 1 | 2))
+                    .map_or((8, 0), |p| (p[1] >> 24, p[1] >> 16 & 0xff))
+            })
+            .collect();
+        let words: usize = submits
+            .iter()
+            .flat_map(|(_, g)| g.iter().map(|(w, _)| w.len()))
+            .sum();
+        let mut hash = DefaultHasher::new();
+        let mut errors = 0;
+        let t = std::time::Instant::now();
+        for round in 0..rounds {
+            let mut mips: BTreeMap<u32, MipPitch> = BTreeMap::new();
+            for (i, (class, gathers)) in submits.iter().enumerate() {
+                let tr = Translator {
+                    class: *class,
+                    syncpt: ids[i].0,
+                    base: ids[i].1,
+                    start: 100,
+                };
+                let g: Vec<Gather> = gathers
+                    .iter()
+                    .map(|(words, relocs)| Gather { words, relocs })
+                    .collect();
+                let job = tr.translate(&g, mips.entry(*class).or_default());
+                if round > 0 {
+                    continue;
+                }
+                match job {
+                    Ok(job) => {
+                        job.words.hash(&mut hash);
+                        for r in &job.relocs {
+                            let t = match &r.target {
+                                Target::Handle(h) => h.id(),
+                                Target::Scratch => 0,
+                            };
+                            (t, r.offset, r.shift, r.word).hash(&mut hash);
+                        }
+                        for c in &job.cmds {
+                            match *c {
+                                Cmd::Gather(n) => (0, n, 0),
+                                Cmd::Wait { syncpt, value } => (1, syncpt, value),
+                                Cmd::WaitRelative { syncpt, value } => (2, syncpt, value),
+                            }
+                            .hash(&mut hash);
+                        }
+                        for p in &job.parts {
+                            (p.cmds, p.incrs).hash(&mut hash);
+                        }
+                        (job.incrs, job.repitch.len()).hash(&mut hash);
+                    }
+                    Err(e) => {
+                        if errors < 3 {
+                            eprintln!("submit {i}: {e:?}");
+                        }
+                        errors += 1;
+                        e.raw_os_error().hash(&mut hash);
+                    }
+                }
+            }
+        }
+        let per = t.elapsed() / rounds as u32;
+        println!(
+            "{} submits, {words} words, {errors} errors: {per:?} per round, {:.1} ns per word, hash {:016x}",
+            submits.len(),
+            per.as_nanos() as f64 / words as f64,
+            hash.finish()
+        );
+    }
+
     /// The 3D blob's list of fragment sequencer commands for a program of
     /// 64 and 16 instructions, as it fetches it, and a program part.
     #[test]
