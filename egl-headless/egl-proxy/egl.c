@@ -779,6 +779,17 @@ static EGLint parse_dmabuf(const EGLint *attribs,
 	    (modifier != DRM_FORMAT_MOD_LINEAR &&
 	     modifier != DRM_FORMAT_MOD_INVALID))
 		return EGL_BAD_MATCH;
+	/*
+	 * The blobs would ignore any other pitch and show the image sheared,
+	 * so fail instead: the client or compositor can then copy.
+	 */
+	if (pix->pitch != nvwsi_dmabuf_pitch(pix->drm_format, pix->width)) {
+		TRACE(": pitch %u of a %ux%u %.4s dma-buf unsupported, need %u",
+		      pix->pitch, pix->width, pix->height,
+		      (char *)&pix->drm_format,
+		      nvwsi_dmabuf_pitch(pix->drm_format, pix->width));
+		return EGL_BAD_MATCH;
+	}
 	return EGL_SUCCESS;
 }
 

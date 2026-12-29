@@ -55,4 +55,16 @@ static inline uint32_t nvwsi_dmabuf_color_format(uint32_t drm_format)
 	return 0;
 }
 
+/*
+ * The only pitch the blobs sample a dma-buf of this width with: the 3D
+ * engine's sampler has no pitch field and derives it from the width, rounded
+ * up to 64 bytes. The colour format's top byte is its bits per pixel.
+ */
+static inline uint32_t nvwsi_dmabuf_pitch(uint32_t drm_format, uint32_t width)
+{
+	uint32_t bpp = nvwsi_dmabuf_color_format(drm_format) >> 24;
+
+	return (width * (bpp / 8) + 63) & ~63u;
+}
+
 #endif
