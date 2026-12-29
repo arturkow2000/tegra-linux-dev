@@ -156,9 +156,12 @@ events! {
     stream_host1x_method(reg: u32, data: u32);
     /// A channel opened; syncpt1 is the 2D one's second syncpoint, or -1.
     channel_open(class: u32, context: u32, syncpt: u32, syncpt1: s32);
-    /// A channel's second syncpoint is below its first, which the blobs
-    /// can't tell apart.
+    /// A channel got a syncpoint not below the 2D channels' second one,
+    /// which the blobs can't tell apart; refused.
     channel_syncpt_order(class: u32, syncpt: u32, syncpt1: u32);
+    /// The 2D channels' second syncpoint, which isn't a hardware one, was
+    /// read, incremented or waited for.
+    syncpt1_used(op: str);
     /// SET_NVMAP_FD of an fd that isn't /dev/nvmap.
     channel_nvmap_fd(class: u32, fd: u32);
     /// A submit started before the previous one was complete.
