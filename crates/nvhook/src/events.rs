@@ -132,6 +132,9 @@ events! {
     gem_close(gem: u32, error: s32);
     /// An nvmap handle got its memory.
     nvmap_alloc(handle: u32, size: u32, gem: u32);
+    /// NVMAP_IOC_MMAP mapped a handle; kept is 1 if a kept mapping of it
+    /// was there already.
+    nvmap_mmap(handle: u32, length: u32, kept: u32);
     /// An operation of an emulated device that isn't emulated yet.
     unimplemented(device: str, operation: str);
     /// An ioctl an emulated device doesn't know.

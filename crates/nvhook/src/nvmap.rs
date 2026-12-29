@@ -8,7 +8,9 @@
 //! mappings are write-combined, which needs no cache maintenance.
 //!
 //! mmap() of /dev/nvmap only reserves address space; NVMAP_IOC_MMAP maps a
-//! handle's GEM object over the reservation.
+//! handle's GEM object over the reservation. The blobs map and unmap a
+//! texture's whole handle for each upload, so an unmapped GEM mapping is
+//! kept, see [`IdleMaps`].
 //!
 //! Like the kernel module, it also has NVMAP_IOC_SHARE and FROM_FD, dma-buf
 //! export and import, for our libnvwsi.
@@ -211,6 +213,8 @@ impl Drop for Memory {
     fn drop(&mut self) {
         // SAFETY: taken once, here, and not used after
         let gem = unsafe { std::mem::ManuallyDrop::take(&mut self.gem) };
+        // they'd keep the memory allocated
+        IdleMaps::forget_gem(gem.handle());
         GemCache::put(gem, std::mem::take(&mut self.cpu));
     }
 }
@@ -457,22 +461,130 @@ impl Drop for Handle {
 }
 
 /// Address space reserved by mmap() of /dev/nvmap, by address: its length
-/// and protection, for the handle NVMAP_IOC_MMAP maps there.
-static RESERVATIONS: Mutex<BTreeMap<usize, (usize, ProtFlags)>> = Mutex::new(BTreeMap::new());
+/// and protection, for the handle NVMAP_IOC_MMAP maps there, and what is
+/// mapped there already, if the reservation is a kept mapping.
+static RESERVATIONS: Mutex<BTreeMap<usize, Reservation>> = Mutex::new(BTreeMap::new());
 
-/// Forgets the reservations within an unmapped range.
+#[derive(Clone, Copy)]
+struct Reservation {
+    len: usize,
+    prot: ProtFlags,
+    mapped: Option<GemMap>,
+}
+
+/// A GEM object mapped at an address of the blobs': its handle and the
+/// offset of the mapping in the DRM file.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct GemMap {
+    gem: u32,
+    offset: u64,
+}
+
+/// Forgets the reservations and mappings within an unmapped range.
 pub fn munmapped(addr: usize, len: usize) {
     let outside = |&a: &usize| a < addr || a >= addr.saturating_add(len);
     RESERVATIONS.lock().unwrap().retain(|a, _| outside(a));
     BLOB_MAPS.lock().unwrap().retain(|a, _| outside(a));
+    IDLE_MAPS.lock().unwrap().retain(|m| outside(&m.addr));
 }
 
-/// The blobs' mappings of GEM objects, by address: the GEM handle. One
-/// still mapped isn't reused, see [`GemCache`].
-static BLOB_MAPS: Mutex<BTreeMap<usize, u32>> = Mutex::new(BTreeMap::new());
+/// The blobs' mappings of GEM objects, by address. One still mapped isn't
+/// reused, see [`GemCache`].
+static BLOB_MAPS: Mutex<BTreeMap<usize, BlobMap>> = Mutex::new(BTreeMap::new());
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct BlobMap {
+    map: GemMap,
+    len: usize,
+    prot: ProtFlags,
+}
 
 fn blob_mapped(gem: u32) -> bool {
-    BLOB_MAPS.lock().unwrap().values().any(|&g| g == gem)
+    BLOB_MAPS.lock().unwrap().values().any(|m| m.map.gem == gem)
+}
+
+/// GEM mappings the blobs unmapped, kept for their next map of the same
+/// handle: they map and unmap a texture's whole handle for each upload, and
+/// a GEM mmap sets up all its page table entries at once, which munmap tears
+/// down again. 325 of 2.7 MB took 120 ms when Plasma's launcher opened.
+///
+/// An mmap() of /dev/nvmap that reserves the same length and protection gets
+/// the most recently kept one. If the blob then maps the same handle and
+/// offset there, nothing is left to do; otherwise the handle it asks for is
+/// mapped over it, as over any reservation. Kept mappings are unmapped when
+/// their handle's memory is freed, and the least recently kept ones beyond
+/// [`IDLE_MAPS_BYTES`].
+struct IdleMaps;
+
+/// At most this much address space is kept mapped, 32-bit as it is.
+const IDLE_MAPS_BYTES: usize = 32 << 20;
+
+#[derive(Clone, Copy, Debug)]
+struct Idle {
+    addr: usize,
+    blob: BlobMap,
+}
+
+/// Least recently kept first.
+static IDLE_MAPS: Mutex<Vec<Idle>> = Mutex::new(Vec::new());
+
+impl IdleMaps {
+    /// Keeps the blob's GEM mapping at `addr` instead of unmapping it, if
+    /// it is exactly one.
+    fn keep(addr: usize, len: usize) -> bool {
+        let blob = {
+            let mut maps = BLOB_MAPS.lock().unwrap();
+            match maps.get(&addr) {
+                Some(m) if m.len == len => maps.remove(&addr).unwrap(),
+                _ => return false,
+            }
+        };
+        RESERVATIONS.lock().unwrap().remove(&addr);
+        let evicted = {
+            let mut idle = IDLE_MAPS.lock().unwrap();
+            idle.push(Idle { addr, blob });
+            let mut total: usize = idle.iter().map(|m| m.blob.len).sum();
+            let mut n = 0;
+            while total > IDLE_MAPS_BYTES {
+                total -= idle[n].blob.len;
+                n += 1;
+            }
+            idle.drain(..n).collect::<Vec<_>>()
+        };
+        evicted.iter().for_each(Self::unmap);
+        true
+    }
+
+    /// The most recently kept mapping of `len` bytes with `prot`, taken.
+    fn take(len: usize, prot: ProtFlags) -> Option<Idle> {
+        let mut idle = IDLE_MAPS.lock().unwrap();
+        let i = idle
+            .iter()
+            .rposition(|m| m.blob.len == len && m.blob.prot == prot)?;
+        Some(idle.remove(i))
+    }
+
+    /// Unmaps the kept mappings of a GEM object.
+    fn forget_gem(gem: u32) {
+        let gone: Vec<Idle> = {
+            let mut idle = IDLE_MAPS.lock().unwrap();
+            let (gone, kept) = idle.drain(..).partition(|m| m.blob.map.gem == gem);
+            *idle = kept;
+            gone
+        };
+        gone.iter().for_each(Self::unmap);
+    }
+
+    fn unmap(m: &Idle) {
+        // SAFETY: ours: the blob unmapped it, and nothing else knows it
+        let _ = unsafe { mm::munmap(m.addr as *mut _, m.blob.len) };
+    }
+}
+
+/// Instead of munmap(): whether the range was a GEM mapping of the blobs',
+/// which is kept for their next mmap() of /dev/nvmap.
+pub fn keep_mapping(addr: usize, len: usize) -> bool {
+    IdleMaps::keep(addr, len)
 }
 
 /// One per open file: its references to handles, counting duplicates.
@@ -618,23 +730,40 @@ impl Nvmap {
             return Err(Errno::ADDRNOTAVAIL);
         }
         let addr = op.addr as usize;
-        let prot = match RESERVATIONS.lock().unwrap().get(&addr) {
-            Some(&(len, prot)) if len == length => prot,
+        let res = match RESERVATIONS.lock().unwrap().get(&addr) {
+            Some(&r) if r.len == length => r,
             _ => return Err(Errno::PERM),
         };
-        let gem_offset = mem.gem.mmap_offset()? + offset as u64;
-        // SAFETY: replaces the blob's reservation, which only it uses
-        unsafe {
-            mm::mmap(
-                addr as *mut _,
-                length,
-                prot,
-                MapFlags::SHARED | MapFlags::FIXED,
-                mem.gem.tegra(),
-                gem_offset,
-            )
-        }?;
-        BLOB_MAPS.lock().unwrap().insert(addr, mem.gem.handle());
+        let map = GemMap {
+            gem: mem.gem.handle(),
+            offset: mem.gem.mmap_offset()? + offset as u64,
+        };
+        // a kept mapping of the same may already be there
+        if res.mapped != Some(map) {
+            // SAFETY: replaces the blob's reservation, which only it uses
+            unsafe {
+                mm::mmap(
+                    addr as *mut _,
+                    length,
+                    res.prot,
+                    MapFlags::SHARED | MapFlags::FIXED,
+                    mem.gem.tegra(),
+                    map.offset,
+                )
+            }?;
+            if let Some(r) = RESERVATIONS.lock().unwrap().get_mut(&addr) {
+                r.mapped = Some(map);
+            }
+        }
+        events::nvmap_mmap(h.id, length as u32, (res.mapped == Some(map)) as u32);
+        BLOB_MAPS.lock().unwrap().insert(
+            addr,
+            BlobMap {
+                map,
+                len: length,
+                prot: res.prot,
+            },
+        );
         Ok(0)
     }
 
@@ -778,6 +907,19 @@ impl Device for Nvmap {
             return Err(Errno::INVAL);
         }
         let prot = ProtFlags::from_bits_retain(prot as u32);
+        // a kept mapping, unless the blob wants an address of its own
+        if addr == 0
+            && flags & libc::MAP_FIXED == 0
+            && let Some(m) = IdleMaps::take(len, prot)
+        {
+            let res = Reservation {
+                len,
+                prot,
+                mapped: Some(m.blob.map),
+            };
+            RESERVATIONS.lock().unwrap().insert(m.addr, res);
+            return Ok(m.addr);
+        }
         // SAFETY: a new mapping, MAP_FIXED isn't passed on
         let addr = unsafe {
             mm::mmap_anonymous(
@@ -787,7 +929,12 @@ impl Device for Nvmap {
                 MapFlags::PRIVATE | MapFlags::NORESERVE,
             )
         }? as usize;
-        RESERVATIONS.lock().unwrap().insert(addr, (len, prot));
+        let res = Reservation {
+            len,
+            prot,
+            mapped: None,
+        };
+        RESERVATIONS.lock().unwrap().insert(addr, res);
         Ok(addr)
     }
 }
@@ -795,6 +942,62 @@ impl Device for Nvmap {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn idle_maps() {
+        const LEN: usize = 16 << 20;
+        let prot = ProtFlags::READ;
+        let mapped = |addr: usize| {
+            // SAFETY: only asks whether the range is mapped
+            unsafe { libc::msync(addr as *mut _, 4096, libc::MS_ASYNC) == 0 }
+        };
+        let addrs: Vec<usize> = (0..3u32)
+            .map(|i| {
+                // SAFETY: a new mapping
+                let addr = unsafe {
+                    mm::mmap_anonymous(
+                        std::ptr::null_mut(),
+                        LEN,
+                        prot,
+                        MapFlags::PRIVATE | MapFlags::NORESERVE,
+                    )
+                }
+                .unwrap() as usize;
+                let map = GemMap {
+                    gem: 9001 + i,
+                    offset: 0,
+                };
+                BLOB_MAPS.lock().unwrap().insert(
+                    addr,
+                    BlobMap {
+                        map,
+                        len: LEN,
+                        prot,
+                    },
+                );
+                addr
+            })
+            .collect();
+        // only an exact unmap of one is kept
+        assert!(!keep_mapping(addrs[0], LEN / 2));
+        assert!(keep_mapping(addrs[0], LEN));
+        assert!(keep_mapping(addrs[1], LEN));
+        assert!(!blob_mapped(9001));
+        // beyond 32 MB the least recently kept goes
+        assert!(keep_mapping(addrs[2], LEN));
+        assert!(!mapped(addrs[0]));
+        assert!(mapped(addrs[1]) && mapped(addrs[2]));
+        // the most recently kept first, of the right length and protection
+        assert!(IdleMaps::take(LEN, ProtFlags::READ | ProtFlags::WRITE).is_none());
+        let m = IdleMaps::take(LEN, prot).unwrap();
+        assert_eq!((m.addr, m.blob.map.gem), (addrs[2], 9003));
+        // freeing a handle's memory unmaps its kept mappings
+        IdleMaps::forget_gem(9002);
+        assert!(!mapped(addrs[1]));
+        assert!(IdleMaps::take(LEN, prot).is_none());
+        // SAFETY: taken back above
+        unsafe { mm::munmap(m.addr as *mut _, LEN) }.unwrap();
+    }
 
     /// The values the blobs use, from the C header.
     #[test]

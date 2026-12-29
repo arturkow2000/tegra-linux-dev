@@ -239,8 +239,12 @@ pub unsafe extern "C" fn mmap(
     }
 }
 
-/// Not an fd call, but nvmap must forget the reservations that are gone.
+/// Not an fd call, but nvmap must forget the reservations that are gone,
+/// and keeps the blobs' GEM mappings.
 pub unsafe extern "C" fn munmap(addr: *mut c_void, len: usize) -> c_int {
+    if nvmap::keep_mapping(addr as usize, len) {
+        return 0;
+    }
     nvmap::munmapped(addr as usize, len);
     // SAFETY: the caller's arguments
     unsafe { libc::munmap(addr, len) }
