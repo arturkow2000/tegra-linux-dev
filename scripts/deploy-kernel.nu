@@ -202,6 +202,13 @@ def parse-conf []: string -> record {
     | reduce -f {} {|it, acc| $acc | insert $it.key ($it.value | str trim) }
 }
 
+# The image's entries log root in on every console with this credential. The
+# image now keeps it for the serial consoles in /etc/credstore, so a test
+# kernel leaves it out, or it also logs root in on tty1-6.
+def drop-autologin []: string -> string {
+    split row ' ' | where {|a| not ($a starts-with 'systemd.set_credential=agetty.autologin:') } | str join ' '
+}
+
 def cmdline-arg [arg: string]: string -> any {
     split row -r '\s+' | parse $"($arg)={value}" | get -o 0.value
 }
@@ -448,7 +455,7 @@ def deploy [ctx: record, work: string] {
         $"linux /($ctx.entry)/zImage"
         $"initrd /($ctx.entry)/initramfs.img"
         ...(if $dtb != null { [$"devicetree /($ctx.entry)/($dtb | path basename)"] } else { [] })
-        ([options $base_entry.options $ctx.append] | compact | str join ' ')
+        ([options ($base_entry.options | drop-autologin) $ctx.append] | compact | str join ' ')
     ] | str join "\n" | $in + "\n" | remote-save $ctx $"($esp_entry).new"
     remote $ctx mv -f $"($esp_entry).new" $esp_entry | ignore
     if not $ctx.no_default { set-loader-default $ctx $"($ctx.entry).conf" }
