@@ -111,7 +111,7 @@ fn is_pseq_list(w: &[u32]) -> bool {
 }
 
 /// The address registers of a class, as Tegra DRM's gr2d.c and gr3d.c know.
-fn is_addr_reg(class: u32, reg: u32) -> bool {
+const fn is_addr_reg(class: u32, reg: u32) -> bool {
     match class {
         CLASS_GR2D | CLASS_GR2D_SB => {
             matches!(
@@ -120,14 +120,81 @@ fn is_addr_reg(class: u32, reg: u32) -> bool {
             )
         }
         CLASS_GR3D => {
-            (0x100..0x120).contains(&reg) && reg % 2 == 0
+            matches!(reg, 0x100..0x120) && reg % 2 == 0
                 || matches!(reg, 0x121 | 0x415 | 0x417 | 0x419 | 0x904 | 0xe2a)
-                || (0x710..0x720).contains(&reg)
-                || (0xe00..0xe10).contains(&reg)
-                || (0xe30..0xe40).contains(&reg)
-                || (0xe50..0xe70).contains(&reg)
+                || matches!(reg, 0x710..0x720 | 0xe00..0xe10 | 0xe30..0xe40 | 0xe50..0xe70)
         }
         _ => false,
+    }
+}
+
+/// Whether a register's data words need [`State::data`] one at a time:
+/// the job's syncpoint increments, addresses, the fragment sequencer's
+/// commands and what [`MipPitch`] follows. The others are copied as they
+/// are, a bulk of them at once.
+fn is_word_reg(class: u32, reg: u32) -> bool {
+    /// Of gr3d and gr2d, a bit per register.
+    const TABLES: [[u32; 128]; 2] = {
+        let mut t = [[0u32; 128]; 2];
+        let mut reg = 0;
+        while reg < 4096 {
+            let (i, bit) = (reg as usize / 32, 1 << (reg % 32));
+            if reg == 0 || is_addr_reg(CLASS_GR3D, reg) || is_gr3d_word_reg(reg) {
+                t[0][i] |= bit;
+            }
+            if reg == 0 || is_addr_reg(CLASS_GR2D, reg) {
+                t[1][i] |= bit;
+            }
+            reg += 1;
+        }
+        t
+    };
+    let t = match class {
+        CLASS_GR3D => &TABLES[0],
+        CLASS_GR2D | CLASS_GR2D_SB => &TABLES[1],
+        // unknown classes: as before, a word at a time
+        _ => return true,
+    };
+    // registers have 12 bits
+    t[(reg as usize / 32) % 128] >> (reg % 32) & 1 != 0
+}
+
+const fn is_gr3d_word_reg(reg: u32) -> bool {
+    (reg >= GR3D_PSEQ_CMD.start && reg < GR3D_PSEQ_CMD.end)
+        || (reg >= GR3D_RT_ADDR && reg < GR3D_RT_PARAMS + 16)
+        || (reg >= GR3D_TEX_ADDR && reg < GR3D_TEX_DESC + 32)
+}
+
+/// The registers an opcode's data words go to, in order.
+#[derive(Clone, Copy)]
+struct Regs {
+    reg: u32,
+    len: usize,
+    /// Of SETCLASS and MASK: which registers from reg on.
+    mask: Option<u32>,
+    incr: bool,
+}
+
+impl Regs {
+    /// Whether any is, testing a NONINCR's register once.
+    fn any(self, f: impl Fn(u32) -> bool) -> bool {
+        match self.mask {
+            None if !self.incr => self.len > 0 && f(self.reg),
+            _ => self.iter().any(f),
+        }
+    }
+
+    fn iter(self) -> impl Iterator<Item = u32> {
+        let mut mask = self.mask.unwrap_or(0);
+        (0..self.len as u32).map(move |k| match self.mask {
+            Some(_) => {
+                let b = mask.trailing_zeros();
+                mask &= mask - 1;
+                self.reg + b
+            }
+            None if self.incr => self.reg + k,
+            None => self.reg,
+        })
     }
 }
 
@@ -519,6 +586,9 @@ impl State<'_> {
 
     /// The words of a gather, or of a command list it fetches.
     fn words(&mut self, w: &[u32], relocs: &Relocs) -> Result<(), Errno> {
+        self.job.words.reserve(w.len());
+        // the next relocation's word, in order
+        let mut next_reloc = relocs.keys().copied().peekable();
         let mut i = 0;
         while i < w.len() {
             let word = w[i];
@@ -526,7 +596,13 @@ impl State<'_> {
             let reg = (word >> 16) & 0xfff;
             i += 1;
             // the registers the opcode's data words go to
-            let regs: Vec<u32> = match op {
+            let masked = |mask: u32| Regs {
+                reg,
+                len: mask.count_ones() as usize,
+                mask: Some(mask),
+                incr: false,
+            };
+            let regs = match op {
                 // SETCLASS
                 0 => {
                     let class = (word >> 6) & 0x3ff;
@@ -536,19 +612,17 @@ impl State<'_> {
                         self.start = self.job.words.len();
                     }
                     self.class = class;
-                    (0..6)
-                        .filter(|b| word >> b & 1 != 0)
-                        .map(|b| reg + b)
-                        .collect()
+                    masked(word & 0x3f)
                 }
                 // INCR, NONINCR
-                1 => (reg..reg + (word & 0xffff)).collect(),
-                2 => vec![reg; (word & 0xffff) as usize],
+                1 | 2 => Regs {
+                    reg,
+                    len: (word & 0xffff) as usize,
+                    mask: None,
+                    incr: op == 1,
+                },
                 // MASK
-                3 => (0..16)
-                    .filter(|b| word >> b & 1 != 0)
-                    .map(|b| reg + b)
-                    .collect(),
+                3 => masked(word & 0xffff),
                 // IMM: the data is in the opcode
                 4 => {
                     if self.class == CLASS_HOST1X {
@@ -578,22 +652,25 @@ impl State<'_> {
                     return Err(Errno::INVAL);
                 }
             };
-            if i + regs.len() > w.len() {
+            let n = regs.len;
+            if i + n > w.len() {
                 events::stream_overrun(word);
                 return Err(Errno::INVAL);
             }
+            let data = &w[i..i + n];
             if self.class == CLASS_HOST1X {
-                for (r, &data) in regs.iter().zip(&w[i..]) {
-                    self.host1x(*r, data)?;
+                for (r, &data) in regs.iter().zip(data) {
+                    self.host1x(r, data)?;
                 }
             } else if self.class == CLASS_GR3D
                 && op == 1
                 && regs
                     .iter()
-                    .zip(&w[i..])
-                    .any(|(r, d)| GR3D_PSEQ_CMD.contains(r) && d >> 28 == GR3D_PSEQ_FETCH)
+                    .zip(data)
+                    .any(|(r, d)| GR3D_PSEQ_CMD.contains(&r) && d >> 28 == GR3D_PSEQ_FETCH)
             {
                 // a register at a time, for fetches of command lists to go
+                let regs: Vec<u32> = regs.iter().collect();
                 let mut k = 0;
                 while k < regs.len() {
                     let (r, data) = (regs[k], w[i + k]);
@@ -609,19 +686,29 @@ impl State<'_> {
                 }
                 self.mip.flush(&mut self.job.words);
             } else {
-                if self.class == CLASS_GR3D && regs.iter().any(|&r| is_shading_state(r)) {
+                if self.class == CLASS_GR3D && regs.any(is_shading_state) {
                     self.drain_after_draw();
                 }
                 self.job.words.push(word);
-                for (k, (&r, &data)) in regs.iter().zip(&w[i..]).enumerate() {
-                    self.data(r, data, relocs.get(&(i + k)))?;
+                // the data as it is, unless a word needs more
+                while next_reloc.next_if(|&r| r < i).is_some() {}
+                let by_word = self.prof.is_some()
+                    || self.pseq_addr.is_some()
+                    || next_reloc.peek().is_some_and(|&r| r < i + n)
+                    || regs.any(|r| is_word_reg(self.class, r));
+                if by_word {
+                    for (k, (r, &data)) in regs.iter().zip(data).enumerate() {
+                        self.data(r, data, relocs.get(&(i + k)))?;
+                    }
+                    self.mip.flush(&mut self.job.words);
+                } else {
+                    self.job.words.extend_from_slice(data);
                 }
-                self.mip.flush(&mut self.job.words);
             }
-            if self.class == CLASS_GR3D && regs.iter().any(|r| GR3D_DRAW.contains(r)) {
+            if self.class == CLASS_GR3D && regs.any(|r| GR3D_DRAW.contains(&r)) {
                 self.drawn = true;
             }
-            i += regs.len();
+            i += n;
             if !self.draw.regs.is_empty() {
                 self.end_draw();
             }
