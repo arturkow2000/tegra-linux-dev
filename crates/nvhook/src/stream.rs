@@ -211,6 +211,9 @@ pub struct Reloc {
     pub shift: u32,
     /// Where to write it in [`Job::words`].
     pub word: u32,
+    /// The job only reads there: gr3d's vertex attributes, indices,
+    /// textures and fragment sequencer commands.
+    pub read_only: bool,
 }
 
 pub enum Cmd {
@@ -874,8 +877,10 @@ impl State<'_> {
     ) -> Result<(), Errno> {
         let word = self.job.words.len() as u32;
         let data = self.count_incr(reg, data);
-        let is_addr = is_addr_reg(self.class, reg)
-            || self.class == CLASS_GR3D && self.pseq_addr.take() == Some(reg);
+        let is_pseq_addr = self.class == CLASS_GR3D && self.pseq_addr.take() == Some(reg);
+        let is_addr = is_addr_reg(self.class, reg) || is_pseq_addr;
+        let read_only =
+            is_pseq_addr || self.class == CLASS_GR3D && matches!(reg, 0x100..=0x121 | 0x710..0x720);
         if self.class == CLASS_GR3D && GR3D_PSEQ_CMD.contains(&reg) && pseq_takes_addr(data) {
             self.pseq_addr = Some(reg + 1);
         }
@@ -889,6 +894,7 @@ impl State<'_> {
                     offset: *offset,
                     shift: *shift,
                     word,
+                    read_only,
                 }
             }),
             None if !is_addr => None,
@@ -897,6 +903,7 @@ impl State<'_> {
                 offset: 0,
                 shift: 0,
                 word,
+                read_only,
             }),
             None => match nvmap::pinned(data) {
                 Some((h, offset)) => Some(Reloc {
@@ -904,6 +911,7 @@ impl State<'_> {
                     offset,
                     shift: 0,
                     word,
+                    read_only,
                 }),
                 None => {
                     events::stream_address(self.class, reg, data);

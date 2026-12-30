@@ -816,7 +816,11 @@ impl Channel {
                 };
                 Ok(drm::abi::SubmitBuf {
                     mapping,
-                    flags: 0,
+                    flags: if r.read_only {
+                        drm::abi::SUBMIT_BUF_READ_ONLY
+                    } else {
+                        0
+                    },
                     target_offset: r.offset.into(),
                     gather_offset_words: r.word,
                     shift: r.shift,

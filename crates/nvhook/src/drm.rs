@@ -17,7 +17,10 @@ use std::{
         fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd},
         unix::ffi::OsStrExt,
     },
-    sync::{Mutex, OnceLock},
+    sync::{
+        Mutex, OnceLock,
+        atomic::{AtomicU8, Ordering},
+    },
 };
 
 use drm::{
@@ -114,6 +117,10 @@ pub mod abi {
         pub gather_offset_words: u32,
         pub shift: u32,
     }
+
+    /// The job only reads the buffer of a [`SubmitBuf`], for the fences
+    /// of shared ones.
+    pub const SUBMIT_BUF_READ_ONLY: u32 = 1 << 1;
 
     pub const SUBMIT_CMD_GATHER_UPTR: u32 = 0;
     pub const SUBMIT_CMD_WAIT_SYNCPT: u32 = 1;
@@ -220,6 +227,19 @@ const SYNCOBJ_HANDLE_TO_FD: Opcode = opcode::read_write::<abi::SyncobjHandle>(b'
 
 /// DRM_TEGRA_NO_TIMEOUT
 pub const NO_TIMEOUT: u32 = u32::MAX;
+
+const READ_ONLY_UNKNOWN: u8 = 0;
+const READ_ONLY_TAKEN: u8 = 1;
+const READ_ONLY_REFUSED: u8 = 2;
+
+fn strip_read_only(bufs: &[abi::SubmitBuf]) -> Vec<abi::SubmitBuf> {
+    bufs.iter()
+        .map(|b| abi::SubmitBuf {
+            flags: b.flags & !abi::SUBMIT_BUF_READ_ONLY,
+            ..*b
+        })
+        .collect()
+}
 
 pub struct Tegra {
     fd: OwnedFd,
@@ -405,7 +425,32 @@ impl Tegra {
             syncobj_signals_ptr: signals.as_ptr() as u64,
             ..Default::default()
         };
-        self.ioctl::<CHANNEL_SUBMIT, _>(&mut args)?;
+        // Kernels without SUBMIT_BUF_READ_ONLY refuse it: then submit
+        // without, from then on.
+        static READ_ONLY: AtomicU8 = AtomicU8::new(READ_ONLY_UNKNOWN);
+        let read_only = READ_ONLY.load(Ordering::Relaxed);
+        let flagged = bufs
+            .iter()
+            .any(|b| b.flags & abi::SUBMIT_BUF_READ_ONLY != 0);
+        let stripped: Vec<_>;
+        if flagged && read_only == READ_ONLY_REFUSED {
+            stripped = strip_read_only(bufs);
+            args.bufs_ptr = stripped.as_ptr() as u64;
+        }
+        match self.ioctl::<CHANNEL_SUBMIT, _>(&mut args) {
+            Err(Errno::INVAL) if flagged && read_only == READ_ONLY_UNKNOWN => {
+                let stripped = strip_read_only(bufs);
+                args.bufs_ptr = stripped.as_ptr() as u64;
+                self.ioctl::<CHANNEL_SUBMIT, _>(&mut args)?;
+                READ_ONLY.store(READ_ONLY_REFUSED, Ordering::Relaxed);
+            }
+            r => {
+                r?;
+                if flagged {
+                    READ_ONLY.store(READ_ONLY_TAKEN, Ordering::Relaxed);
+                }
+            }
+        }
         Ok(args.syncpt.value)
     }
 
