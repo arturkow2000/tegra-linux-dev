@@ -47,6 +47,8 @@ struct Points {
 /// The timelines by their syncpoint.
 static TIMELINES: Mutex<BTreeMap<u32, Weak<Timeline>>> = Mutex::new(BTreeMap::new());
 
+// Threads may queue jobs while they exit, from the destructors of the
+// blobs' thread locals, after these are gone: then they have no fences.
 thread_local! {
     /// The last job this thread queued on each timeline, and its point.
     static LAST: RefCell<Vec<(Weak<Timeline>, u64)>> = const { RefCell::new(Vec::new()) };
@@ -97,7 +99,8 @@ impl Timeline {
         }
         state.jobs.push_back((value, point));
         drop(state);
-        LAST.with_borrow_mut(|last| {
+        let _ = LAST.try_with(|last| {
+            let mut last = last.borrow_mut();
             last.retain(|(t, _)| t.strong_count() > 0 && !std::ptr::eq(t.as_ptr(), &**self));
             last.push((Arc::downgrade(self), point));
         });
@@ -146,11 +149,14 @@ fn fence(syncpt: u32, value: u32) -> Result<OwnedFd, Errno> {
 
 /// The fence of this thread's jobs.
 fn thread_fence() -> Result<OwnedFd, Errno> {
-    let points: Vec<_> = LAST.with_borrow(|last| {
-        last.iter()
-            .filter_map(|(t, p)| Some((t.upgrade()?, *p)))
-            .collect()
-    });
+    let points: Vec<_> = LAST
+        .try_with(|last| {
+            last.borrow()
+                .iter()
+                .filter_map(|(t, p)| Some((t.upgrade()?, *p)))
+                .collect()
+        })
+        .unwrap_or_default();
     let mut fence: Option<OwnedFd> = None;
     for (tl, point) in points {
         let f = tl.syncobj.export_point(point)?;
@@ -175,17 +181,20 @@ fn is_signalled(fence: BorrowedFd<'_>) -> bool {
 /// What this thread's next job must wait for, merged into one sync_file,
 /// or None.
 pub fn thread_waits() -> Result<Option<OwnedFd>, Errno> {
-    WAITS.with_borrow_mut(|waits| {
-        waits.retain(|f| !is_signalled(f.as_fd()));
-        let mut fence: Option<OwnedFd> = None;
-        for f in waits.iter() {
-            fence = Some(match fence {
-                Some(prev) => sync::merge(prev.as_fd(), f.as_fd())?,
-                None => f.try_clone().map_err(|_| Errno::NOMEM)?,
-            });
-        }
-        Ok(fence)
-    })
+    WAITS
+        .try_with(|waits| {
+            let mut waits = waits.borrow_mut();
+            waits.retain(|f| !is_signalled(f.as_fd()));
+            let mut fence: Option<OwnedFd> = None;
+            for f in waits.iter() {
+                fence = Some(match fence {
+                    Some(prev) => sync::merge(prev.as_fd(), f.as_fd())?,
+                    None => f.try_clone().map_err(|_| Errno::NOMEM)?,
+                });
+            }
+            Ok(fence)
+        })
+        .unwrap_or(Ok(None))
 }
 
 fn ret(r: Result<OwnedFd, Errno>) -> c_int {
@@ -244,7 +253,7 @@ pub extern "C" fn nvhook_thread_wait(fd: c_int) -> c_int {
         let fence = unsafe { BorrowedFd::borrow_raw(fd) };
         let fence = fence.try_clone_to_owned().map_err(|_| Errno::BADF)?;
         if !is_signalled(fence.as_fd()) {
-            WAITS.with_borrow_mut(|w| w.push(fence));
+            let _ = WAITS.try_with(|w| w.borrow_mut().push(fence));
         }
         Ok(())
     });
