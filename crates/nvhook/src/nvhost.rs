@@ -213,6 +213,42 @@ fn reloc_in_bounds(offset: u32, size: usize) -> bool {
 const SYNCPT1: u32 = 31;
 static SYNCPT1_VALUE: AtomicU32 = AtomicU32::new(0);
 
+/// The kernel's syncpoint IDs by the blobs', which keep them in a 32-bit
+/// mask, 0 for none: virtual syncpoints have IDs from 32 up. A blob ID is
+/// the kernel's where it can be, for hardware syncpoints.
+static BLOB_SYNCPTS: [AtomicU32; SYNCPT1 as usize] =
+    [const { AtomicU32::new(0) }; SYNCPT1 as usize];
+
+/// The kernel's syncpoint ID for the blobs' `id`: unchanged if none of our
+/// channels has it.
+pub fn kernel_syncpt(id: u32) -> u32 {
+    match BLOB_SYNCPTS
+        .get(id as usize)
+        .map(|k| k.load(Ordering::Relaxed))
+    {
+        Some(k) if k != 0 => k,
+        _ => id,
+    }
+}
+
+/// A blob ID for the kernel's syncpoint `kernel`, below [`SYNCPT1`].
+fn blob_syncpt_alloc(kernel: u32) -> Option<u32> {
+    let take = |id: u32| {
+        BLOB_SYNCPTS[id as usize]
+            .compare_exchange(0, kernel, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    };
+    if kernel < SYNCPT1 && take(kernel) {
+        return Some(kernel);
+    }
+    // 0 is the kernel's
+    (1..SYNCPT1).find(|&id| take(id))
+}
+
+fn blob_syncpt_free(id: u32) {
+    BLOB_SYNCPTS[id as usize].store(0, Ordering::Relaxed);
+}
+
 /// Whether a wait for `thresh` is done at `value`, wrapping like host1x.
 fn syncpt_reached(value: u32, thresh: u32) -> bool {
     value.wrapping_sub(thresh) as i32 >= 0
@@ -241,12 +277,13 @@ pub struct SyncptMax {
 
 impl SyncptMax {
     pub fn open(id: u32) -> Result<Self, Errno> {
-        let max = MAXES.lock().unwrap().get(&id).copied();
+        let kernel = if id == SYNCPT1 { id } else { kernel_syncpt(id) };
+        let max = MAXES.lock().unwrap().get(&kernel).copied();
         // never incremented by us, it's at its max
         let max = match max {
             Some(max) => max,
             None if id == SYNCPT1 => SYNCPT1_VALUE.load(Ordering::Relaxed),
-            None => Tegra::get()?.syncpt_read(id)?,
+            None => Tegra::get()?.syncpt_read(kernel)?,
         };
         Ok(Self {
             text: format!("{max}\n").into_bytes(),
@@ -296,7 +333,8 @@ impl Ctrl {
                 Err(Errno::AGAIN)
             }
         } else {
-            self.tegra.syncpt_wait(args.id, args.thresh, timeout)
+            self.tegra
+                .syncpt_wait(kernel_syncpt(args.id), args.thresh, timeout)
         };
         args.value = r?;
         Ok(0)
@@ -317,7 +355,7 @@ impl Device for Ctrl {
                     events::syncpt1_used(b"read");
                     SYNCPT1_VALUE.load(Ordering::Relaxed)
                 } else {
-                    self.tegra.syncpt_read(args.id)?
+                    self.tegra.syncpt_read(kernel_syncpt(args.id))?
                 };
                 Ok(0)
             }
@@ -330,12 +368,13 @@ impl Device for Ctrl {
                     return Ok(0);
                 }
                 // the max follows, like downstream's for client managed ones
+                let id = kernel_syncpt(args.id);
                 let mut maxes = MAXES.lock().unwrap();
-                self.tegra.syncpt_incr(args.id)?;
-                if let Some(max) = maxes.get_mut(&args.id) {
+                self.tegra.syncpt_incr(id)?;
+                if let Some(max) = maxes.get_mut(&id) {
                     *max = max.wrapping_add(1);
                 } else {
-                    maxes.insert(args.id, self.tegra.syncpt_read(args.id)?);
+                    maxes.insert(id, self.tegra.syncpt_read(id)?);
                 }
                 Ok(0)
             }
@@ -470,9 +509,11 @@ pub struct Channel {
     engine: Engine,
     tegra: &'static Tegra,
     context: u32,
-    /// The job syncpoint. The 2D blobs want a second one, like downstream's
-    /// 2D_1, which they get as [`SYNCPT1`].
+    /// The job syncpoint, and the blobs' ID for it, see [`kernel_syncpt`].
+    /// The 2D blobs want a second one, like downstream's 2D_1, which they
+    /// get as [`SYNCPT1`].
     syncpt: u32,
+    blob_syncpt: u32,
     /// What address 0 is relocated to, see [`crate::stream`], and its
     /// mapping. Made at the first use.
     scratch: OnceLock<(Gem, u32)>,
@@ -492,13 +533,12 @@ impl Channel {
             e
         };
         let syncpt = tegra.syncpoint_allocate().map_err(cleanup)?;
-        // the blobs take the lower id for the job syncpoint: it must be below
-        // SYNCPT1, on any channel, as CTRL calls on SYNCPT1 never reach it
-        if syncpt >= SYNCPT1 {
+        // below SYNCPT1: the blobs take the lower bit for the job syncpoint
+        let Some(blob_syncpt) = blob_syncpt_alloc(syncpt) else {
             events::channel_syncpt_order(engine.class(), syncpt, SYNCPT1);
             let _ = tegra.syncpoint_free(syncpt);
             return Err(cleanup(Errno::BUSY));
-        }
+        };
         // from here on, drop cleans up
         let owned = || tegra.syncobj_create();
         let channel = |sync_in| Self {
@@ -506,6 +546,7 @@ impl Channel {
             tegra,
             context,
             syncpt,
+            blob_syncpt,
             scratch: OnceLock::new(),
             sync_in,
             timeline: Timeline::new(tegra, syncpt, caps),
@@ -516,6 +557,7 @@ impl Channel {
             Err(e) => {
                 let _ = tegra.channel_close(context);
                 let _ = tegra.syncpoint_free(syncpt);
+                blob_syncpt_free(blob_syncpt);
                 return Err(e);
             }
         };
@@ -554,8 +596,9 @@ impl Channel {
         Ok(*mapping)
     }
 
+    /// Of the blobs' IDs.
     fn owns_syncpt(&self, id: u32) -> bool {
-        id == self.syncpt
+        id == self.blob_syncpt
     }
 
     fn get_syncpoints(&self, args: &mut abi::GetParam) -> Result<c_int, Errno> {
@@ -567,7 +610,7 @@ impl Channel {
             Engine::Gr2d => bit(SYNCPT1)?,
             Engine::Gr3d => 0,
         };
-        args.value = bit(self.syncpt)? | syncpt1;
+        args.value = bit(self.blob_syncpt)? | syncpt1;
         Ok(0)
     }
 
@@ -721,7 +764,8 @@ impl Channel {
             return Err(Errno::FAULT);
         };
         let gathers = Self::gathers(&submit)?;
-        let syncpt = submit.hdr.syncpt_id;
+        // the kernel's ID, submit_ext checked it is ours
+        let syncpt = self.syncpt;
         let start = match state.last {
             Some((id, value)) if id == syncpt => value,
             _ => self.tegra.syncpt_read(syncpt)?,
@@ -809,7 +853,7 @@ impl Channel {
         let signal = self
             .timeline
             .as_ref()
-            .filter(|_| submit.hdr.syncpt_id == self.syncpt)
+            .filter(|_| syncpt == self.syncpt)
             .map(|tl| tl.signal());
         // a job too big for one of the kernel goes as several in a row: the
         // first waits for sync_in, the last signals
@@ -845,7 +889,7 @@ impl Channel {
                 .tegra
                 .channel_submit(
                     self.context,
-                    submit.hdr.syncpt_id,
+                    syncpt,
                     incrs,
                     &part_bufs,
                     &cmds[cmd0..cmd1],
@@ -858,7 +902,7 @@ impl Channel {
                 Ok(fence) => fence,
                 // the parts before queued: jobs start after them
                 Err(e) if n > 0 => {
-                    state.last = Some((submit.hdr.syncpt_id, args.value));
+                    state.last = Some((syncpt, args.value));
                     return Err(e);
                 }
                 Err(e) => return Err(e),
@@ -868,24 +912,22 @@ impl Channel {
         if let (Some(tl), Some(signal)) = (&self.timeline, signal) {
             tl.queued(signal.point, args.value);
         }
-        events::flush(class, submit.hdr.syncpt_id, args.value);
+        events::flush(class, syncpt, args.value);
         if !job.draws.is_empty() {
             crate::prof::submitted(args.value, &job.draws);
         }
         for r in &job.relocs {
             if let Target::Handle(h) = &r.target {
-                h.used(submit.hdr.syncpt_id, args.value);
+                h.used(syncpt, args.value);
             }
         }
-        state.last = Some((submit.hdr.syncpt_id, args.value));
-        set_max(submit.hdr.syncpt_id, args.value);
+        state.last = Some((syncpt, args.value));
+        set_max(syncpt, args.value);
         // TEMPORARY: NVHOOK_SYNC_SUBMIT=1 finishes every job before returning,
         // to tell sync problems from wrong rendering
         static SYNC_SUBMIT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if *SYNC_SUBMIT.get_or_init(|| std::env::var_os("NVHOOK_SYNC_SUBMIT").is_some()) {
-            let _ = self
-                .tegra
-                .syncpt_wait(submit.hdr.syncpt_id, args.value, 2000);
+            let _ = self.tegra.syncpt_wait(syncpt, args.value, 2000);
         }
 
         // jobs hold the mappings they use
@@ -904,6 +946,7 @@ impl Drop for Channel {
         // mappings go with the channel
         let _ = self.tegra.channel_close(self.context);
         let _ = self.tegra.syncpoint_free(self.syncpt);
+        blob_syncpt_free(self.blob_syncpt);
     }
 }
 

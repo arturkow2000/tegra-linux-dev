@@ -189,8 +189,12 @@ pub mod abi {
     #[derive(Clone, Copy, Pod, Zeroable, Default)]
     pub struct SyncpointAllocate {
         pub id: u32,
-        pub padding: u32,
+        pub flags: u32,
     }
+
+    /// Of [`SyncpointAllocate::flags`]: one bound to a hardware syncpoint
+    /// only while in use, with an ID from the number of those up.
+    pub const SYNCPOINT_VIRTUAL: u32 = 1 << 0;
 }
 
 const fn drm_iowr<T>(nr: u8) -> Opcode {
@@ -426,14 +430,26 @@ impl Tegra {
 
     /// A client managed syncpoint, which only the CPU increments, freed with
     /// [`Self::syncpoint_free`] or the process.
+    /// A virtual syncpoint where the kernel has them, else a hardware one:
+    /// kernels before them ignore the flag, later ones without them refuse
+    /// it.
     pub fn syncpoint_allocate(&self) -> Result<u32, Errno> {
-        let mut args = abi::SyncpointAllocate::default();
-        self.ioctl::<SYNCPOINT_ALLOCATE, _>(&mut args)?;
+        let mut args = abi::SyncpointAllocate {
+            id: 0,
+            flags: abi::SYNCPOINT_VIRTUAL,
+        };
+        match self.ioctl::<SYNCPOINT_ALLOCATE, _>(&mut args) {
+            Err(Errno::OPNOTSUPP | Errno::INVAL) => {
+                args = abi::SyncpointAllocate::default();
+                self.ioctl::<SYNCPOINT_ALLOCATE, _>(&mut args)?;
+            }
+            r => r?,
+        }
         Ok(args.id)
     }
 
     pub fn syncpoint_free(&self, id: u32) -> Result<(), Errno> {
-        self.ioctl::<SYNCPOINT_FREE, _>(&mut abi::SyncpointAllocate { id, padding: 0 })
+        self.ioctl::<SYNCPOINT_FREE, _>(&mut abi::SyncpointAllocate { id, flags: 0 })
     }
 }
 

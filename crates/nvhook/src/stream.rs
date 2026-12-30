@@ -22,7 +22,7 @@ use std::{
 use rustix::io::Errno;
 
 use crate::{
-    events,
+    events, nvhost,
     nvmap::{self, Handle},
     prof,
 };
@@ -631,7 +631,8 @@ impl State<'_> {
                         events::stream_imm_address(self.class, reg, word & 0xffff);
                         return Err(Errno::INVAL);
                     } else {
-                        self.count_incr(reg, word & 0xffff);
+                        let imm = self.count_incr(reg, word & 0xffff);
+                        let word = word & !0xffff | imm;
                         self.job.words.push(word);
                         if self.class == CLASS_GR3D {
                             self.mip
@@ -717,11 +718,18 @@ impl State<'_> {
     }
 
     /// Counts the blob's increments of the job's syncpoint, register 0 of
-    /// the engines' classes.
-    fn count_incr(&mut self, reg: u32, data: u32) {
-        if reg == 0 && self.class != CLASS_HOST1X && data & 0xff == self.tr.syncpt {
+    /// the engines' classes, and gives the kernel's syncpoint ID for the
+    /// blob's of such data.
+    fn count_incr(&mut self, reg: u32, data: u32) -> u32 {
+        if reg != 0 || self.class == CLASS_HOST1X {
+            return data;
+        }
+        // INCR_SYNCPT has it in bits 7:0
+        let data = data & !0xff | nvhost::kernel_syncpt(data & 0xff) & 0xff;
+        if data & 0xff == self.tr.syncpt {
             self.incrs += 1;
         }
+        data
     }
 
     /// Before shading state changes after a draw, unless the blob waited
@@ -865,7 +873,7 @@ impl State<'_> {
         reloc: Option<&(Arc<Handle>, u32, u32)>,
     ) -> Result<(), Errno> {
         let word = self.job.words.len() as u32;
-        self.count_incr(reg, data);
+        let data = self.count_incr(reg, data);
         let is_addr = is_addr_reg(self.class, reg)
             || self.class == CLASS_GR3D && self.pseq_addr.take() == Some(reg);
         if self.class == CLASS_GR3D && GR3D_PSEQ_CMD.contains(&reg) && pseq_takes_addr(data) {
@@ -944,7 +952,9 @@ impl State<'_> {
 
     /// A host1x class method, taken out of the stream.
     fn host1x(&mut self, reg: u32, data: u32) -> Result<(), Errno> {
-        let syncpt = data >> 24;
+        // a syncpoint ID for waits, a wait base ID for the base methods
+        let base = data >> 24;
+        let syncpt = nvhost::kernel_syncpt(base);
         match reg {
             HOST1X_WAIT_SYNCPT => {
                 let value = self.absolute(syncpt, data & 0xff_ffff, 0xff_ffff);
@@ -972,10 +982,10 @@ impl State<'_> {
                 }
             }
             // the base is the first byte for these
-            HOST1X_INCR_SYNCPT_BASE if syncpt == self.tr.base => {
+            HOST1X_INCR_SYNCPT_BASE if base == self.tr.base => {
                 self.base = self.base.add(data & 0xff_ffff)
             }
-            HOST1X_LOAD_SYNCPT_BASE if syncpt == self.tr.base => {
+            HOST1X_LOAD_SYNCPT_BASE if base == self.tr.base => {
                 self.base = Base::Absolute(data & 0xff_ffff)
             }
             _ => {
