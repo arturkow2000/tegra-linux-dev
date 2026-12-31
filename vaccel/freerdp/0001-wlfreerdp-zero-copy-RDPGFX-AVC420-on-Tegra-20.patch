@@ -1,0 +1,3527 @@
+From 64c7ff596399bdd4a0f8b9209451733afb11adbc Mon Sep 17 00:00:00 2001
+From: Artur Kowalski <noreply@example.invalid>
+Date: Thu, 31 Dec 2026 20:49:35 +0000
+Subject: [PATCH] wlfreerdp: zero-copy RDPGFX AVC420 on Tegra 20 (tegra-vde +
+ GR2D)
+
+---
+ client/Wayland/CMakeLists.txt                |   23 +
+ client/Wayland/protocols/linux-dmabuf-v1.xml |  585 +++++++++
+ client/Wayland/tegra/tegra2d.c               |  498 ++++++++
+ client/Wayland/tegra/tegra2d.h               |   77 ++
+ client/Wayland/tegra/tegra_drm.h             | 1182 ++++++++++++++++++
+ client/Wayland/wlf_channels.c                |   15 +
+ client/Wayland/wlf_tegra.c                   |  834 ++++++++++++
+ client/Wayland/wlf_tegra.h                   |   35 +
+ client/Wayland/wlfreerdp.c                   |   33 +
+ client/Wayland/wlfreerdp.h                   |    5 +
+ uwac/include/uwac/uwac.h                     |   16 +
+ uwac/libuwac/uwac-display.c                  |   25 +-
+ uwac/libuwac/uwac-window.c                   |    5 +
+ 13 files changed, 3331 insertions(+), 2 deletions(-)
+ create mode 100644 client/Wayland/protocols/linux-dmabuf-v1.xml
+ create mode 100644 client/Wayland/tegra/tegra2d.c
+ create mode 100644 client/Wayland/tegra/tegra2d.h
+ create mode 100644 client/Wayland/tegra/tegra_drm.h
+ create mode 100644 client/Wayland/wlf_tegra.c
+ create mode 100644 client/Wayland/wlf_tegra.h
+
+diff --git a/client/Wayland/CMakeLists.txt b/client/Wayland/CMakeLists.txt
+index dc96b7b..3718afb 100644
+--- a/client/Wayland/CMakeLists.txt
++++ b/client/Wayland/CMakeLists.txt
+@@ -49,6 +49,29 @@ endif()
+ 
+ list(APPEND ${MODULE_PREFIX}_LIBS freerdp-client uwac)
+ 
++# RDPGFX AVC420 through the Tegra 20 VDE and GR2D, no CPU copies
++option(WITH_WAYLAND_TEGRA "Wayland client: zero-copy H.264 on Tegra (tegra-vde, GR2D)" OFF)
++if(WITH_WAYLAND_TEGRA)
++  find_package(FFmpeg REQUIRED COMPONENTS AVCODEC AVUTIL)
++  find_path(LIBDRM_INCLUDE_DIR drm.h PATH_SUFFIXES libdrm REQUIRED)
++  set(TEGRA_PROTO ${CMAKE_CURRENT_SOURCE_DIR}/protocols/linux-dmabuf-v1.xml)
++  set(TEGRA_GEN ${CMAKE_CURRENT_BINARY_DIR}/protocols)
++  add_custom_command(
++    OUTPUT ${TEGRA_GEN}/linux-dmabuf-v1-client-protocol.h ${TEGRA_GEN}/linux-dmabuf-v1-protocol.c
++    COMMAND ${CMAKE_COMMAND} -E make_directory ${TEGRA_GEN}
++    COMMAND ${WAYLAND_SCANNER} client-header < ${TEGRA_PROTO} > ${TEGRA_GEN}/linux-dmabuf-v1-client-protocol.h
++    COMMAND ${WAYLAND_SCANNER} private-code < ${TEGRA_PROTO} > ${TEGRA_GEN}/linux-dmabuf-v1-protocol.c
++    DEPENDS ${TEGRA_PROTO}
++  )
++  list(APPEND ${MODULE_PREFIX}_SRCS wlf_tegra.c wlf_tegra.h tegra/tegra2d.c tegra/tegra2d.h tegra/tegra_drm.h
++       ${TEGRA_GEN}/linux-dmabuf-v1-client-protocol.h ${TEGRA_GEN}/linux-dmabuf-v1-protocol.c
++  )
++  include_directories(${TEGRA_GEN})
++  include_directories(SYSTEM ${FFMPEG_INCLUDE_DIRS} ${LIBDRM_INCLUDE_DIR})
++  add_compile_definitions(WITH_WAYLAND_TEGRA)
++  list(APPEND ${MODULE_PREFIX}_LIBS ${FFMPEG_LIBRARIES})
++endif()
++
+ addtargetwithresourcefile(${MODULE_NAME} TRUE ${FREERDP_VERSION} ${MODULE_PREFIX}_SRCS)
+ 
+ target_link_libraries(${MODULE_NAME} PRIVATE ${${MODULE_PREFIX}_LIBS})
+diff --git a/client/Wayland/protocols/linux-dmabuf-v1.xml b/client/Wayland/protocols/linux-dmabuf-v1.xml
+new file mode 100644
+index 0000000..12d09fb
+--- /dev/null
++++ b/client/Wayland/protocols/linux-dmabuf-v1.xml
+@@ -0,0 +1,585 @@
++<?xml version="1.0" encoding="UTF-8"?>
++<protocol name="linux_dmabuf_v1">
++
++  <copyright>
++    Copyright © 2014, 2015 Collabora, Ltd.
++
++    Permission is hereby granted, free of charge, to any person obtaining a
++    copy of this software and associated documentation files (the "Software"),
++    to deal in the Software without restriction, including without limitation
++    the rights to use, copy, modify, merge, publish, distribute, sublicense,
++    and/or sell copies of the Software, and to permit persons to whom the
++    Software is furnished to do so, subject to the following conditions:
++
++    The above copyright notice and this permission notice (including the next
++    paragraph) shall be included in all copies or substantial portions of the
++    Software.
++
++    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL
++    THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
++    FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
++    DEALINGS IN THE SOFTWARE.
++  </copyright>
++
++  <interface name="zwp_linux_dmabuf_v1" version="5">
++    <description summary="factory for creating dmabuf-based wl_buffers">
++      This interface offers ways to create generic dmabuf-based wl_buffers.
++
++      For more information about dmabuf, see:
++      https://www.kernel.org/doc/html/next/userspace-api/dma-buf-alloc-exchange.html
++
++      Clients can use the get_surface_feedback request to get dmabuf feedback
++      for a particular surface. If the client wants to retrieve feedback not
++      tied to a surface, they can use the get_default_feedback request.
++
++      The following are required from clients:
++
++      - Clients must ensure that either all data in the dma-buf is
++        coherent for all subsequent read access or that coherency is
++        correctly handled by the underlying kernel-side dma-buf
++        implementation.
++
++      - Don't make any more attachments after sending the buffer to the
++        compositor. Making more attachments later increases the risk of
++        the compositor not being able to use (re-import) an existing
++        dmabuf-based wl_buffer.
++
++      The underlying graphics stack must ensure the following:
++
++      - The dmabuf file descriptors relayed to the server will stay valid
++        for the whole lifetime of the wl_buffer. This means the server may
++        at any time use those fds to import the dmabuf into any kernel
++        sub-system that might accept it.
++
++      However, when the underlying graphics stack fails to deliver the
++      promise, because of e.g. a device hot-unplug which raises internal
++      errors, after the wl_buffer has been successfully created the
++      compositor must not raise protocol errors to the client when dmabuf
++      import later fails.
++
++      To create a wl_buffer from one or more dmabufs, a client creates a
++      zwp_linux_dmabuf_params_v1 object with a zwp_linux_dmabuf_v1.create_params
++      request. All planes required by the intended format are added with
++      the 'add' request. Finally, a 'create' or 'create_immed' request is
++      issued, which has the following outcome depending on the import success.
++
++      The 'create' request,
++      - on success, triggers a 'created' event which provides the final
++        wl_buffer to the client.
++      - on failure, triggers a 'failed' event to convey that the server
++        cannot use the dmabufs received from the client.
++
++      For the 'create_immed' request,
++      - on success, the server immediately imports the added dmabufs to
++        create a wl_buffer. No event is sent from the server in this case.
++      - on failure, the server can choose to either:
++        - terminate the client by raising a fatal error.
++        - mark the wl_buffer as failed, and send a 'failed' event to the
++          client. If the client uses a failed wl_buffer as an argument to any
++          request, the behaviour is compositor implementation-defined.
++
++      For all DRM formats and unless specified in another protocol extension,
++      pre-multiplied alpha is used for pixel values.
++
++      Unless specified otherwise in another protocol extension, implicit
++      synchronization is used. In other words, compositors and clients must
++      wait and signal fences implicitly passed via the DMA-BUF's reservation
++      mechanism.
++    </description>
++
++    <request name="destroy" type="destructor">
++      <description summary="unbind the factory">
++        Objects created through this interface, especially wl_buffers, will
++        remain valid.
++      </description>
++    </request>
++
++    <request name="create_params">
++      <description summary="create a temporary object for buffer parameters">
++        This temporary object is used to collect multiple dmabuf handles into
++        a single batch to create a wl_buffer. It can only be used once and
++        should be destroyed after a 'created' or 'failed' event has been
++        received.
++      </description>
++      <arg name="params_id" type="new_id" interface="zwp_linux_buffer_params_v1"
++           summary="the new temporary"/>
++    </request>
++
++    <event name="format" deprecated-since="4">
++      <description summary="supported buffer format">
++        This event advertises one buffer format that the server supports.
++        All the supported formats are advertised once when the client
++        binds to this interface. A roundtrip after binding guarantees
++        that the client has received all supported formats.
++
++        For the definition of the format codes, see the
++        zwp_linux_buffer_params_v1::create request.
++
++        Starting version 4, the format event is deprecated and must not be
++        sent by compositors. Instead, use get_default_feedback or
++        get_surface_feedback.
++      </description>
++      <arg name="format" type="uint" summary="DRM_FORMAT code"/>
++    </event>
++
++    <event name="modifier" since="3" deprecated-since="4">
++      <description summary="supported buffer format modifier">
++        This event advertises the formats that the server supports, along with
++        the modifiers supported for each format. All the supported modifiers
++        for all the supported formats are advertised once when the client
++        binds to this interface. A roundtrip after binding guarantees that
++        the client has received all supported format-modifier pairs.
++
++        For legacy support, DRM_FORMAT_MOD_INVALID (that is, modifier_hi ==
++        0x00ffffff and modifier_lo == 0xffffffff) is allowed in this event.
++        It indicates that the server can support the format with an implicit
++        modifier. When a plane has DRM_FORMAT_MOD_INVALID as its modifier, it
++        is as if no explicit modifier is specified. The effective modifier
++        will be derived from the dmabuf.
++
++        A compositor that sends valid modifiers and DRM_FORMAT_MOD_INVALID for
++        a given format supports both explicit modifiers and implicit modifiers.
++
++        For the definition of the format and modifier codes, see the
++        zwp_linux_buffer_params_v1::create and zwp_linux_buffer_params_v1::add
++        requests.
++
++        Starting version 4, the modifier event is deprecated and must not be
++        sent by compositors. Instead, use get_default_feedback or
++        get_surface_feedback.
++      </description>
++      <arg name="format" type="uint" summary="DRM_FORMAT code"/>
++      <arg name="modifier_hi" type="uint"
++           summary="high 32 bits of layout modifier"/>
++      <arg name="modifier_lo" type="uint"
++           summary="low 32 bits of layout modifier"/>
++    </event>
++
++    <!-- Version 4 additions -->
++
++    <request name="get_default_feedback" since="4">
++      <description summary="get default feedback">
++        This request creates a new wp_linux_dmabuf_feedback object not bound
++        to a particular surface. This object will deliver feedback about dmabuf
++        parameters to use if the client doesn't support per-surface feedback
++        (see get_surface_feedback).
++      </description>
++      <arg name="id" type="new_id" interface="zwp_linux_dmabuf_feedback_v1"/>
++    </request>
++
++    <request name="get_surface_feedback" since="4">
++      <description summary="get feedback for a surface">
++        This request creates a new wp_linux_dmabuf_feedback object for the
++        specified wl_surface. This object will deliver feedback about dmabuf
++        parameters to use for buffers attached to this surface.
++
++        If the surface is destroyed before the wp_linux_dmabuf_feedback object,
++        the feedback object becomes inert.
++      </description>
++      <arg name="id" type="new_id" interface="zwp_linux_dmabuf_feedback_v1"/>
++      <arg name="surface" type="object" interface="wl_surface"/>
++    </request>
++  </interface>
++
++  <interface name="zwp_linux_buffer_params_v1" version="5">
++    <description summary="parameters for creating a dmabuf-based wl_buffer">
++      This temporary object is a collection of dmabufs and other
++      parameters that together form a single logical buffer. The temporary
++      object may eventually create one wl_buffer unless cancelled by
++      destroying it before requesting 'create'.
++
++      Single-planar formats only require one dmabuf, however
++      multi-planar formats may require more than one dmabuf. For all
++      formats, an 'add' request must be called once per plane (even if the
++      underlying dmabuf fd is identical).
++
++      You must use consecutive plane indices ('plane_idx' argument for 'add')
++      from zero to the number of planes used by the drm_fourcc format code.
++      All planes required by the format must be given exactly once, but can
++      be given in any order. Each plane index can only be set once; subsequent
++      calls with a plane index which has already been set will result in a
++      plane_set error being generated.
++    </description>
++
++    <enum name="error">
++      <entry name="already_used" value="0"
++             summary="the dmabuf_batch object has already been used to create a wl_buffer"/>
++      <entry name="plane_idx" value="1"
++             summary="plane index out of bounds"/>
++      <entry name="plane_set" value="2"
++             summary="the plane index was already set"/>
++      <entry name="incomplete" value="3"
++             summary="missing or too many planes to create a buffer"/>
++      <entry name="invalid_format" value="4"
++             summary="format not supported"/>
++      <entry name="invalid_dimensions" value="5"
++             summary="invalid width or height"/>
++      <entry name="out_of_bounds" value="6"
++             summary="offset + stride * height goes out of dmabuf bounds"/>
++      <entry name="invalid_wl_buffer" value="7"
++             summary="invalid wl_buffer resulted from importing dmabufs via
++               the create_immed request on given buffer_params"/>
++    </enum>
++
++    <request name="destroy" type="destructor">
++      <description summary="delete this object, used or not">
++        Cleans up the temporary data sent to the server for dmabuf-based
++        wl_buffer creation.
++      </description>
++    </request>
++
++    <request name="add">
++      <description summary="add a dmabuf to the temporary set">
++        This request adds one dmabuf to the set in this
++        zwp_linux_buffer_params_v1.
++
++        The 64-bit unsigned value combined from modifier_hi and modifier_lo
++        is the dmabuf layout modifier. DRM AddFB2 ioctl calls this the
++        fb modifier, which is defined in drm_mode.h of Linux UAPI.
++        This is an opaque token. Drivers use this token to express tiling,
++        compression, etc. driver-specific modifications to the base format
++        defined by the DRM fourcc code.
++
++        Starting from version 4, the invalid_format protocol error is sent if
++        the format + modifier pair was not advertised as supported.
++
++        Starting from version 5, the invalid_format protocol error is sent if
++        all planes don't use the same modifier.
++
++        This request raises the PLANE_IDX error if plane_idx is too large.
++        The error PLANE_SET is raised if attempting to set a plane that
++        was already set.
++      </description>
++      <arg name="fd" type="fd" summary="dmabuf fd"/>
++      <arg name="plane_idx" type="uint" summary="plane index"/>
++      <arg name="offset" type="uint" summary="offset in bytes"/>
++      <arg name="stride" type="uint" summary="stride in bytes"/>
++      <arg name="modifier_hi" type="uint"
++           summary="high 32 bits of layout modifier"/>
++      <arg name="modifier_lo" type="uint"
++           summary="low 32 bits of layout modifier"/>
++    </request>
++
++    <enum name="flags" bitfield="true">
++      <entry name="y_invert" value="1" summary="contents are y-inverted"/>
++      <entry name="interlaced" value="2" summary="content is interlaced"/>
++      <entry name="bottom_first" value="4" summary="bottom field first"/>
++    </enum>
++
++    <request name="create">
++      <description summary="create a wl_buffer from the given dmabufs">
++        This asks for creation of a wl_buffer from the added dmabuf
++        buffers. The wl_buffer is not created immediately but returned via
++        the 'created' event if the dmabuf sharing succeeds. The sharing
++        may fail at runtime for reasons a client cannot predict, in
++        which case the 'failed' event is triggered.
++
++        The 'format' argument is a DRM_FORMAT code, as defined by the
++        libdrm's drm_fourcc.h. The Linux kernel's DRM sub-system is the
++        authoritative source on how the format codes should work.
++
++        The 'flags' is a bitfield of the flags defined in enum "flags".
++        'y_invert' means the that the image needs to be y-flipped.
++
++        Flag 'interlaced' means that the frame in the buffer is not
++        progressive as usual, but interlaced. An interlaced buffer as
++        supported here must always contain both top and bottom fields.
++        The top field always begins on the first pixel row. The temporal
++        ordering between the two fields is top field first, unless
++        'bottom_first' is specified. It is undefined whether 'bottom_first'
++        is ignored if 'interlaced' is not set.
++
++        This protocol does not convey any information about field rate,
++        duration, or timing, other than the relative ordering between the
++        two fields in one buffer. A compositor may have to estimate the
++        intended field rate from the incoming buffer rate. It is undefined
++        whether the time of receiving wl_surface.commit with a new buffer
++        attached, applying the wl_surface state, wl_surface.frame callback
++        trigger, presentation, or any other point in the compositor cycle
++        is used to measure the frame or field times. There is no support
++        for detecting missed or late frames/fields/buffers either, and
++        there is no support whatsoever for cooperating with interlaced
++        compositor output.
++
++        The composited image quality resulting from the use of interlaced
++        buffers is explicitly undefined. A compositor may use elaborate
++        hardware features or software to deinterlace and create progressive
++        output frames from a sequence of interlaced input buffers, or it
++        may produce substandard image quality. However, compositors that
++        cannot guarantee reasonable image quality in all cases are recommended
++        to just reject all interlaced buffers.
++
++        Any argument errors, including non-positive width or height,
++        mismatch between the number of planes and the format, bad
++        format, bad offset or stride, may be indicated by fatal protocol
++        errors: INCOMPLETE, INVALID_FORMAT, INVALID_DIMENSIONS,
++        OUT_OF_BOUNDS.
++
++        Dmabuf import errors in the server that are not obvious client
++        bugs are returned via the 'failed' event as non-fatal. This
++        allows attempting dmabuf sharing and falling back in the client
++        if it fails.
++
++        This request can be sent only once in the object's lifetime, after
++        which the only legal request is destroy. This object should be
++        destroyed after issuing a 'create' request. Attempting to use this
++        object after issuing 'create' raises ALREADY_USED protocol error.
++
++        It is not mandatory to issue 'create'. If a client wants to
++        cancel the buffer creation, it can just destroy this object.
++      </description>
++      <arg name="width" type="int" summary="base plane width in pixels"/>
++      <arg name="height" type="int" summary="base plane height in pixels"/>
++      <arg name="format" type="uint" summary="DRM_FORMAT code"/>
++      <arg name="flags" type="uint" enum="flags" summary="see enum flags"/>
++    </request>
++
++    <event name="created">
++      <description summary="buffer creation succeeded">
++        This event indicates that the attempted buffer creation was
++        successful. It provides the new wl_buffer referencing the dmabuf(s).
++
++        Upon receiving this event, the client should destroy the
++        zwp_linux_buffer_params_v1 object.
++      </description>
++      <arg name="buffer" type="new_id" interface="wl_buffer"
++           summary="the newly created wl_buffer"/>
++    </event>
++
++    <event name="failed">
++      <description summary="buffer creation failed">
++        This event indicates that the attempted buffer creation has
++        failed. It usually means that one of the dmabuf constraints
++        has not been fulfilled.
++
++        Upon receiving this event, the client should destroy the
++        zwp_linux_buffer_params_v1 object.
++      </description>
++    </event>
++
++    <request name="create_immed" since="2">
++      <description summary="immediately create a wl_buffer from the given
++                     dmabufs">
++        This asks for immediate creation of a wl_buffer by importing the
++        added dmabufs.
++
++        In case of import success, no event is sent from the server, and the
++        wl_buffer is ready to be used by the client.
++
++        Upon import failure, either of the following may happen, as seen fit
++        by the implementation:
++        - the client is terminated with one of the following fatal protocol
++          errors:
++          - INCOMPLETE, INVALID_FORMAT, INVALID_DIMENSIONS, OUT_OF_BOUNDS,
++            in case of argument errors such as mismatch between the number
++            of planes and the format, bad format, non-positive width or
++            height, or bad offset or stride.
++          - INVALID_WL_BUFFER, in case the cause for failure is unknown or
++            platform specific.
++        - the server creates an invalid wl_buffer, marks it as failed and
++          sends a 'failed' event to the client. The result of using this
++          invalid wl_buffer as an argument in any request by the client is
++          defined by the compositor implementation.
++
++        This takes the same arguments as a 'create' request, and obeys the
++        same restrictions.
++      </description>
++      <arg name="buffer_id" type="new_id" interface="wl_buffer"
++           summary="id for the newly created wl_buffer"/>
++      <arg name="width" type="int" summary="base plane width in pixels"/>
++      <arg name="height" type="int" summary="base plane height in pixels"/>
++      <arg name="format" type="uint" summary="DRM_FORMAT code"/>
++      <arg name="flags" type="uint" enum="flags" summary="see enum flags"/>
++    </request>
++  </interface>
++
++  <interface name="zwp_linux_dmabuf_feedback_v1" version="5">
++    <description summary="dmabuf feedback">
++      This object advertises dmabuf parameters feedback. This includes the
++      preferred devices and the supported formats/modifiers.
++
++      The parameters are sent once when this object is created and whenever they
++      change. The done event is always sent once after all parameters have been
++      sent. When a single parameter changes, all parameters are re-sent by the
++      compositor.
++
++      Compositors can re-send the parameters when the current client buffer
++      allocations are sub-optimal. Compositors should not re-send the
++      parameters if re-allocating the buffers would not result in a more optimal
++      configuration. In particular, compositors should avoid sending the exact
++      same parameters multiple times in a row.
++
++      The tranche_target_device and tranche_formats events are grouped by
++      tranches of preference. For each tranche, a tranche_target_device, one
++      tranche_flags and one or more tranche_formats events are sent, followed
++      by a tranche_done event finishing the list. The tranches are sent in
++      descending order of preference. All formats and modifiers in the same
++      tranche have the same preference.
++
++      To send parameters, the compositor sends one main_device event, tranches
++      (each consisting of one tranche_target_device event, one tranche_flags
++      event, tranche_formats events and then a tranche_done event), then one
++      done event.
++    </description>
++
++    <request name="destroy" type="destructor">
++      <description summary="destroy the feedback object">
++        Using this request a client can tell the server that it is not going to
++        use the wp_linux_dmabuf_feedback object anymore.
++      </description>
++    </request>
++
++    <event name="done">
++      <description summary="all feedback has been sent">
++        This event is sent after all parameters of a wp_linux_dmabuf_feedback
++        object have been sent.
++
++        This allows changes to the wp_linux_dmabuf_feedback parameters to be
++        seen as atomic, even if they happen via multiple events.
++      </description>
++    </event>
++
++    <event name="format_table">
++      <description summary="format and modifier table">
++        This event provides a file descriptor which can be memory-mapped to
++        access the format and modifier table.
++
++        The table contains a tightly packed array of consecutive format +
++        modifier pairs. Each pair is 16 bytes wide. It contains a format as a
++        32-bit unsigned integer, followed by 4 bytes of unused padding, and a
++        modifier as a 64-bit unsigned integer. The native endianness is used.
++
++        The client must map the file descriptor in read-only private mode.
++
++        Compositors are not allowed to mutate the table file contents once this
++        event has been sent. Instead, compositors must create a new, separate
++        table file and re-send feedback parameters. Compositors are allowed to
++        store duplicate format + modifier pairs in the table.
++      </description>
++      <arg name="fd" type="fd" summary="table file descriptor"/>
++      <arg name="size" type="uint" summary="table size, in bytes"/>
++    </event>
++
++    <event name="main_device">
++      <description summary="preferred main device">
++        This event advertises the main device that the server prefers to use
++        when direct scan-out to the target device isn't possible. The
++        advertised main device may be different for each
++        wp_linux_dmabuf_feedback object, and may change over time.
++
++        There is exactly one main device. The compositor must send at least
++        one preference tranche with tranche_target_device equal to main_device.
++
++        Clients need to create buffers that the main device can import and
++        read from, otherwise creating the dmabuf wl_buffer will fail (see the
++        wp_linux_buffer_params.create and create_immed requests for details).
++        The main device will also likely be kept active by the compositor,
++        so clients can use it instead of waking up another device for power
++        savings.
++
++        In general the device is a DRM node. The DRM node type (primary vs.
++        render) is unspecified. Clients must not rely on the compositor sending
++        a particular node type. Clients cannot check two devices for equality
++        by comparing the dev_t value.
++
++        If explicit modifiers are not supported and the client performs buffer
++        allocations on a different device than the main device, then the client
++        must force the buffer to have a linear layout.
++      </description>
++      <arg name="device" type="array" summary="device dev_t value"/>
++    </event>
++
++    <event name="tranche_done">
++      <description summary="a preference tranche has been sent">
++        This event splits tranche_target_device and tranche_formats events in
++        preference tranches. It is sent after a set of tranche_target_device
++        and tranche_formats events; it represents the end of a tranche. The
++        next tranche will have a lower preference.
++      </description>
++    </event>
++
++    <event name="tranche_target_device">
++      <description summary="target device">
++        This event advertises the target device that the server prefers to use
++        for a buffer created given this tranche. The advertised target device
++        may be different for each preference tranche, and may change over time.
++
++        There is exactly one target device per tranche.
++
++        The target device may be a scan-out device, for example if the
++        compositor prefers to directly scan-out a buffer created given this
++        tranche. The target device may be a rendering device, for example if
++        the compositor prefers to texture from said buffer.
++
++        The client can use this hint to allocate the buffer in a way that makes
++        it accessible from the target device, ideally directly. The buffer must
++        still be accessible from the main device, either through direct import
++        or through a potentially more expensive fallback path. If the buffer
++        can't be directly imported from the main device then clients must be
++        prepared for the compositor changing the tranche priority or making
++        wl_buffer creation fail (see the wp_linux_buffer_params.create and
++        create_immed requests for details).
++
++        If the device is a DRM node, the DRM node type (primary vs. render) is
++        unspecified. Clients must not rely on the compositor sending a
++        particular node type. Clients cannot check two devices for equality by
++        comparing the dev_t value.
++
++        This event is tied to a preference tranche, see the tranche_done event.
++      </description>
++      <arg name="device" type="array" summary="device dev_t value"/>
++    </event>
++
++    <event name="tranche_formats">
++      <description summary="supported buffer format modifier">
++        This event advertises the format + modifier combinations that the
++        compositor supports.
++
++        It carries an array of indices, each referring to a format + modifier
++        pair in the last received format table (see the format_table event).
++        Each index is a 16-bit unsigned integer in native endianness.
++
++        For legacy support, DRM_FORMAT_MOD_INVALID is an allowed modifier.
++        It indicates that the server can support the format with an implicit
++        modifier. When a buffer has DRM_FORMAT_MOD_INVALID as its modifier, it
++        is as if no explicit modifier is specified. The effective modifier
++        will be derived from the dmabuf.
++
++        A compositor that sends valid modifiers and DRM_FORMAT_MOD_INVALID for
++        a given format supports both explicit modifiers and implicit modifiers.
++
++        Compositors must not send duplicate format + modifier pairs within the
++        same tranche or across two different tranches with the same target
++        device and flags.
++
++        This event is tied to a preference tranche, see the tranche_done event.
++
++        For the definition of the format and modifier codes, see the
++        wp_linux_buffer_params.create request.
++      </description>
++      <arg name="indices" type="array" summary="array of 16-bit indexes"/>
++    </event>
++
++    <enum name="tranche_flags" bitfield="true">
++      <entry name="scanout" value="1" summary="direct scan-out tranche"/>
++    </enum>
++
++    <event name="tranche_flags">
++      <description summary="tranche flags">
++        This event sets tranche-specific flags.
++
++        The scanout flag is a hint that direct scan-out may be attempted by the
++        compositor on the target device if the client appropriately allocates a
++        buffer. How to allocate a buffer that can be scanned out on the target
++        device is implementation-defined.
++
++        This event is tied to a preference tranche, see the tranche_done event.
++      </description>
++      <arg name="flags" type="uint" enum="tranche_flags" summary="tranche flags"/>
++    </event>
++  </interface>
++
++</protocol>
+diff --git a/client/Wayland/tegra/tegra2d.c b/client/Wayland/tegra/tegra2d.c
+new file mode 100644
+index 0000000..452a383
+--- /dev/null
++++ b/client/Wayland/tegra/tegra2d.c
+@@ -0,0 +1,498 @@
++// SPDX-License-Identifier: MIT
++/*
++ * GR2D stretch blit (class 0x52) YUV 4:2:0 -> XRGB8888, after the Tegra 2
++ * TRM (DP-04508-001, chapter 29) and grate's libvdpau-tegra
++ * host1x_gr2d_surface_blit().
++ */
++#include <dirent.h>
++#include <errno.h>
++#include <fcntl.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/ioctl.h>
++#include <time.h>
++#include <unistd.h>
++
++#include <drm.h>
++#include "tegra_drm.h"
++
++#include "tegra2d.h"
++
++#define HOST1X_CLASS_GR2D	0x51
++#define HOST1X_CLASS_GR2D_SB	0x52
++
++#define OP_SETCL(off, cls, mask) \
++	((0u << 28) | ((off) << 16) | ((cls) << 6) | (mask))
++#define OP_NONINCR(off, n)	((2u << 28) | ((off) << 16) | (n))
++#define OP_MASK(off, mask)	((3u << 28) | ((off) << 16) | (mask))
++
++#define SYNC_COND_OP_DONE	1
++
++/* G2 formats (SBFORMAT SIFMT/DIFMT) */
++#define G2_FMT_YUV_OB		0	/* planar 4:2:0 with IMODE, U/V offset binary */
++#define G2_FMT_B8G8R8A8		15	/* DRM ARGB8888/XRGB8888 */
++
++#define IMPORT_SLOTS		32
++#define MAX_WORDS		64
++#define MAX_RELOCS		8
++
++struct import {
++	struct t2d_bo bo;
++	unsigned long used;	/* LRU tick, 0 when free */
++};
++
++struct t2d {
++	int fd;
++	uint32_t context;
++	uint32_t syncpt;
++	int read_only;		/* kernel takes DRM_TEGRA_SUBMIT_BUF_READ_ONLY */
++	unsigned long tick;
++	struct import imports[IMPORT_SLOTS];
++};
++
++static int xioctl(int fd, unsigned long req, void *arg)
++{
++	int r;
++
++	do
++		r = ioctl(fd, req, arg);
++	while (r < 0 && errno == EINTR);
++	return r < 0 ? -errno : 0;
++}
++
++static int is_tegra(int fd)
++{
++	char name[16] = "";
++	struct drm_version v = { .name = name, .name_len = sizeof(name) - 1 };
++
++	return !xioctl(fd, DRM_IOCTL_VERSION, &v) && !strcmp(name, "tegra");
++}
++
++static int open_node(const char *node)
++{
++	struct dirent *e;
++	char path[64];
++	DIR *d;
++	int fd;
++
++	if (node)
++		return open(node, O_RDWR | O_CLOEXEC);
++
++	d = opendir("/dev/dri");
++	if (!d)
++		return -1;
++	while ((e = readdir(d))) {
++		if (strncmp(e->d_name, "renderD", 7))
++			continue;
++		snprintf(path, sizeof(path), "/dev/dri/%s", e->d_name);
++		fd = open(path, O_RDWR | O_CLOEXEC);
++		if (fd >= 0 && is_tegra(fd)) {
++			closedir(d);
++			return fd;
++		}
++		if (fd >= 0)
++			close(fd);
++	}
++	closedir(d);
++	errno = ENODEV;
++	return -1;
++}
++
++struct t2d *t2d_open(const char *node)
++{
++	struct drm_tegra_channel_open ch = { .host1x_class = HOST1X_CLASS_GR2D };
++	struct drm_tegra_syncpoint_allocate sp = { 0 };
++	struct t2d *t = calloc(1, sizeof(*t));
++	int r;
++
++	if (!t)
++		return NULL;
++	t->read_only = 1;
++	t->fd = open_node(node);
++	if (t->fd < 0)
++		goto fail;
++	r = xioctl(t->fd, DRM_IOCTL_TEGRA_CHANNEL_OPEN, &ch);
++	if (r)
++		goto fail_errno;
++	t->context = ch.context;
++	r = xioctl(t->fd, DRM_IOCTL_TEGRA_SYNCPOINT_ALLOCATE, &sp);
++	if (r)
++		goto fail_errno;
++	t->syncpt = sp.id;
++	return t;
++
++fail_errno:
++	errno = -r;
++fail:
++	r = errno;
++	if (t->fd >= 0)
++		close(t->fd);
++	free(t);
++	errno = r;
++	return NULL;
++}
++
++static void bo_release(struct t2d *t, struct t2d_bo *bo)
++{
++	struct drm_tegra_channel_unmap um = {
++		.context = t->context, .mapping = bo->mapping,
++	};
++	struct drm_gem_close gc = { .handle = bo->handle };
++
++	if (bo->mapping)
++		xioctl(t->fd, DRM_IOCTL_TEGRA_CHANNEL_UNMAP, &um);
++	if (bo->handle)
++		xioctl(t->fd, DRM_IOCTL_GEM_CLOSE, &gc);
++	memset(bo, 0, sizeof(*bo));
++}
++
++void t2d_import_flush(struct t2d *t)
++{
++	for (int i = 0; i < IMPORT_SLOTS; i++)
++		if (t->imports[i].used) {
++			bo_release(t, &t->imports[i].bo);
++			t->imports[i].used = 0;
++		}
++}
++
++void t2d_close(struct t2d *t)
++{
++	struct drm_tegra_channel_close cc;
++	struct drm_tegra_syncpoint_free sf;
++
++	if (!t)
++		return;
++	t2d_import_flush(t);
++	sf = (struct drm_tegra_syncpoint_free){ .id = t->syncpt };
++	xioctl(t->fd, DRM_IOCTL_TEGRA_SYNCPOINT_FREE, &sf);
++	cc = (struct drm_tegra_channel_close){ .context = t->context };
++	xioctl(t->fd, DRM_IOCTL_TEGRA_CHANNEL_CLOSE, &cc);
++	close(t->fd);
++	free(t);
++}
++
++static int bo_map(struct t2d *t, struct t2d_bo *bo, uint32_t flags)
++{
++	struct drm_tegra_channel_map m = {
++		.context = t->context, .handle = bo->handle, .flags = flags,
++	};
++	int r = xioctl(t->fd, DRM_IOCTL_TEGRA_CHANNEL_MAP, &m);
++
++	if (!r)
++		bo->mapping = m.mapping;
++	return r;
++}
++
++int t2d_rgb_create(struct t2d *t, uint32_t width, uint32_t height,
++		   struct t2d_rgb *out)
++{
++	struct drm_tegra_gem_create gc = { 0 };
++	struct drm_prime_handle ph = { 0 };
++	int r;
++
++	memset(out, 0, sizeof(*out));
++	out->fd = -1;
++	out->width = width;
++	out->height = height;
++	/* the blob's sampler derives the row pitch from the width like this */
++	out->pitch = (width * 4 + 63) & ~63u;
++	gc.size = (uint64_t)out->pitch * height;
++	r = xioctl(t->fd, DRM_IOCTL_TEGRA_GEM_CREATE, &gc);
++	if (r)
++		return r;
++	out->bo.handle = gc.handle;
++	out->bo.size = gc.size;
++	r = bo_map(t, &out->bo, DRM_TEGRA_CHANNEL_MAP_READ_WRITE);
++	if (r)
++		goto fail;
++	ph.handle = gc.handle;
++	ph.flags = DRM_CLOEXEC | DRM_RDWR;
++	r = xioctl(t->fd, DRM_IOCTL_PRIME_HANDLE_TO_FD, &ph);
++	if (r)
++		goto fail;
++	out->fd = ph.fd;
++	return 0;
++
++fail:
++	bo_release(t, &out->bo);
++	return r;
++}
++
++void t2d_rgb_destroy(struct t2d *t, struct t2d_rgb *rgb)
++{
++	if (rgb->fd >= 0)
++		close(rgb->fd);
++	rgb->fd = -1;
++	bo_release(t, &rgb->bo);
++}
++
++const struct t2d_bo *t2d_import(struct t2d *t, int dmabuf_fd)
++{
++	struct drm_prime_handle ph = { .fd = dmabuf_fd };
++	struct import *slot = NULL;
++	int r;
++
++	if (xioctl(t->fd, DRM_IOCTL_PRIME_FD_TO_HANDLE, &ph))
++		return NULL;
++
++	t->tick++;
++	/* the same dma-buf always gives the same handle while it's open */
++	for (int i = 0; i < IMPORT_SLOTS; i++)
++		if (t->imports[i].used && t->imports[i].bo.handle == ph.handle) {
++			t->imports[i].used = t->tick;
++			return &t->imports[i].bo;
++		}
++
++	for (int i = 0; i < IMPORT_SLOTS; i++)
++		if (!slot || t->imports[i].used < slot->used)
++			slot = &t->imports[i];
++	if (slot->used)
++		bo_release(t, &slot->bo);	/* least recently used */
++
++	slot->bo = (struct t2d_bo){ .handle = ph.handle };
++	r = bo_map(t, &slot->bo, DRM_TEGRA_CHANNEL_MAP_READ);
++	if (r) {
++		struct drm_gem_close gc = { .handle = ph.handle };
++
++		xioctl(t->fd, DRM_IOCTL_GEM_CLOSE, &gc);
++		slot->used = 0;
++		errno = -r;
++		return NULL;
++	}
++	slot->used = t->tick;
++	return &slot->bo;
++}
++
++/* Fixed point helpers, as the TRM describes the fields */
++static uint32_t s_fix(double v, int frac, int mag_bits)
++{
++	uint32_t m = (uint32_t)((v < 0 ? -v : v) * (1 << frac) + 0.5);
++
++	if (m >= 1u << mag_bits)
++		m = (1u << mag_bits) - 1;
++	return (v < 0 ? 1u << mag_bits : 0) | m;
++}
++
++struct csc {
++	int yos;			/* added to Y before the matrix */
++	double cyx, cur, cvr, cug, cvg, cub, cvb;
++};
++
++static const struct csc cscs[] = {
++	/* FreeRDP's YUV2R/G/B: 403, -48/-120, 475 over 256 */
++	[T2D_CSC_BT709_FULL] = { 0, 1.0, 0, 403 / 256.0, -48 / 256.0,
++				 -120 / 256.0, 475 / 256.0, 0 },
++	[T2D_CSC_BT601_LIMITED] = { -16, 1.1644, 0, 1.5960, -0.3918, -0.8130,
++				    2.0172, 0 },
++	[T2D_CSC_BT709_LIMITED] = { -16, 1.1644, 0, 1.7927, -0.2132, -0.5329,
++				    2.1124, 0 },
++};
++
++static void csc_words(enum t2d_csc which, uint32_t w[3])
++{
++	const struct csc *c = &cscs[which];
++	uint32_t cyx = (uint32_t)(c->cyx * 128 + 0.5) & 0xff;	/* 1.7 */
++
++	/* CSCFIRST: YOS 31:24, CVR 21:12 (s2.7), CUB 9:0 (s2.7) */
++	w[0] = ((uint32_t)c->yos & 0xff) << 24 | s_fix(c->cvr, 7, 9) << 12 |
++	       s_fix(c->cub, 7, 9);
++	/* CSCSECOND: CYX 31:24, CUR 21:12 (s2.7), CUG 8:0 (s1.7) */
++	w[1] = cyx << 24 | s_fix(c->cur, 7, 9) << 12 | s_fix(c->cug, 7, 8);
++	/* CSCTHIRD: CVB 25:16 (s2.7), CVG 8:0 (s1.7) */
++	w[2] = s_fix(c->cvb, 7, 9) << 16 | s_fix(c->cvg, 7, 8);
++}
++
++/* DDA step, 6.12, as the TRM: (src - 1) / (dst - 1) */
++static uint32_t dda_step(uint32_t src, uint32_t dst, int *filter)
++{
++	double s = dst > 1 ? (double)(src > 1 ? src - 1 : 1) / (dst - 1) : 1.0;
++
++	*filter = s != 1.0;
++	if (s < 1.0 / 4096) {
++		s = 1.0 / 4096;
++		*filter = 0;
++	}
++	if (s > 64.0 - 1.0 / 4096) {
++		s = 64.0 - 1.0 / 4096;
++		*filter = 0;
++	}
++	return (uint32_t)(s * 4096 + 0.5) & ((1 << 18) - 1);
++}
++
++struct job {
++	uint32_t w[MAX_WORDS];
++	struct drm_tegra_submit_buf b[MAX_RELOCS];
++	unsigned int nw, nb;
++};
++
++static void push(struct job *j, uint32_t v)
++{
++	j->w[j->nw++] = v;
++}
++
++static void push_reloc(struct job *j, const struct t2d_bo *bo, uint32_t off,
++		       int read_only)
++{
++	j->b[j->nb++] = (struct drm_tegra_submit_buf){
++		.mapping = bo->mapping,
++		.flags = read_only ? DRM_TEGRA_SUBMIT_BUF_READ_ONLY : 0,
++		.reloc = { .target_offset = off, .gather_offset_words = j->nw },
++	};
++	push(j, 0xdeadbeef);	/* patched by the kernel */
++}
++
++static int submit(struct t2d *t, struct job *j, uint32_t *fence)
++{
++	struct drm_tegra_submit_cmd cmd = {
++		.type = DRM_TEGRA_SUBMIT_CMD_GATHER_UPTR,
++		.gather_uptr = { .words = j->nw },
++	};
++	struct drm_tegra_channel_submit s = {
++		.context = t->context,
++		.num_bufs = j->nb,
++		.num_cmds = 1,
++		.gather_data_words = j->nw,
++		.bufs_ptr = (uintptr_t)j->b,
++		.cmds_ptr = (uintptr_t)&cmd,
++		.gather_data_ptr = (uintptr_t)j->w,
++		.syncpt = { .id = t->syncpt, .increments = 1 },
++	};
++	int r;
++
++	if (!t->read_only)
++		for (unsigned int i = 0; i < j->nb; i++)
++			j->b[i].flags &= ~DRM_TEGRA_SUBMIT_BUF_READ_ONLY;
++	r = xioctl(t->fd, DRM_IOCTL_TEGRA_CHANNEL_SUBMIT, &s);
++	if (r == -EINVAL && t->read_only) {
++		/* kernels before READ_ONLY refuse the flag */
++		t->read_only = 0;
++		return submit(t, j, fence);
++	}
++	if (!r)
++		*fence = s.syncpt.value;
++	return r;
++}
++
++int t2d_yuv420_to_rgb(struct t2d *t, const struct t2d_yuv *src,
++		      enum t2d_csc csc, const struct t2d_rgb *dst,
++		      uint32_t dx, uint32_t dy, uint32_t dw, uint32_t dh,
++		      uint32_t *fence)
++{
++	uint32_t c[3], hstep, vstep, controlsb, dst_off;
++	struct job j = { .nw = 0 };
++	int hfen, vfen;
++
++	if (!dw || !dh || dx + dw > dst->width || dy + dh > dst->height ||
++	    src->width < 2 || src->height < 2 || (src->offset[1] & 15) ||
++	    (src->offset[2] & 15))
++		return -EINVAL;
++
++	csc_words(csc, c);
++	hstep = dda_step(src->width, dw, &hfen);
++	vstep = dda_step(src->height, dh, &vfen);
++	/* HFTYPE 7 disables the horizontal filter, 0 is pure interpolation */
++	controlsb = (hfen ? 0u : 7u) << 20 | (vfen ? 1u : 0u) << 18 |
++		    3u << 8 /* UVST: G2UVSTRIDE */ | 1u << 5 /* IMODE planar */;
++	dst_off = dy * dst->pitch + dx * 4;
++
++	push(&j, OP_SETCL(0, HOST1X_CLASS_GR2D_SB, 0));
++	/* TRIGGER, CMDSEL, VDDA, VDDAINI, HDDA, HDDAINILS */
++	push(&j, OP_MASK(0x009, 0xf09));
++	push(&j, 0x38);		/* start on the write to DSTSIZE */
++	push(&j, 1);		/* CMDSEL: StretchBLT */
++	push(&j, vstep);
++	push(&j, 0);
++	push(&j, hstep);
++	push(&j, 0);
++	/* VBA/UBA SB surface bases */
++	push(&j, OP_MASK(0x04b, 0x3));
++	push_reloc(&j, src->bo[2], src->offset[2], 1);
++	push_reloc(&j, src->bo[1], src->offset[1], 1);
++	/* CSCFIRST..THIRD, UBA, VBA, SBFORMAT, CONTROLSB, -SECOND, -MAIN */
++	push(&j, OP_MASK(0x015, 0x7e7));
++	push(&j, c[0]);
++	push(&j, c[1]);
++	push(&j, c[2]);
++	push_reloc(&j, src->bo[1], src->offset[1], 1);
++	push_reloc(&j, src->bo[2], src->offset[2], 1);
++	push(&j, G2_FMT_B8G8R8A8 << 8 | G2_FMT_YUV_OB);
++	push(&j, controlsb);
++	push(&j, 0);
++	/* DSTDIR, SRCDIR, DSTCD 32 bpp */
++	push(&j, 1u << 28 | 1u << 27 | 2u << 16);
++	/* UVSTRIDE, TILEMODE, SRCBA_SB_SURFBASE, DSTBA_SB_SURFBASE */
++	push(&j, OP_MASK(0x044, 0x35));
++	push(&j, src->pitch[1]);
++	push(&j, 0);		/* all linear */
++	push_reloc(&j, src->bo[0], src->offset[0], 1);
++	push_reloc(&j, &dst->bo, dst_off, 0);
++	/* DSTBA, DSTST, SRCBA, SRCST, SRCSIZE, DSTSIZE (the trigger) */
++	push(&j, OP_MASK(0x02b, 0x3149));
++	push_reloc(&j, &dst->bo, dst_off, 0);
++	push(&j, dst->pitch);
++	push_reloc(&j, src->bo[0], src->offset[0], 1);
++	push(&j, src->pitch[0]);
++	push(&j, (src->height - 1) << 16 | src->width);
++	push(&j, (dh - 1) << 16 | dw);
++	/* the job's end */
++	push(&j, OP_NONINCR(0x000, 1));
++	push(&j, SYNC_COND_OP_DONE << 8 | t->syncpt);
++
++	return submit(t, &j, fence);
++}
++
++int t2d_rgb_copy(struct t2d *t, const struct t2d_rgb *src,
++		 const struct t2d_rgb *dst, uint32_t *fence)
++{
++	struct job j = { .nw = 0 };
++
++	if (src->width != dst->width || src->height != dst->height)
++		return -EINVAL;
++
++	/* the same stretch blit, RGB in: no CSC, no filters, 1:1 */
++	push(&j, OP_SETCL(0, HOST1X_CLASS_GR2D_SB, 0));
++	push(&j, OP_MASK(0x009, 0xf09));
++	push(&j, 0x38);
++	push(&j, 1);
++	push(&j, 1u << 12);
++	push(&j, 0);
++	push(&j, 1u << 12);
++	push(&j, 0);
++	/* SBFORMAT, CONTROLSB, CONTROLSECOND, CONTROLMAIN */
++	push(&j, OP_MASK(0x01c, 0xf));
++	push(&j, G2_FMT_B8G8R8A8 << 8 | G2_FMT_B8G8R8A8);
++	push(&j, 7u << 20 | 1u << 19);	/* HFTYPE off, DISCSC */
++	push(&j, 0);
++	push(&j, 1u << 28 | 1u << 27 | 2u << 16);
++	/* TILEMODE, SRCBA_SB_SURFBASE, DSTBA_SB_SURFBASE */
++	push(&j, OP_MASK(0x046, 0xd));
++	push(&j, 0);
++	push_reloc(&j, &src->bo, 0, 1);
++	push_reloc(&j, &dst->bo, 0, 0);
++	push(&j, OP_MASK(0x02b, 0x3149));
++	push_reloc(&j, &dst->bo, 0, 0);
++	push(&j, dst->pitch);
++	push_reloc(&j, &src->bo, 0, 1);
++	push(&j, src->pitch);
++	push(&j, (src->height - 1) << 16 | src->width);
++	push(&j, (dst->height - 1) << 16 | dst->width);
++	push(&j, OP_NONINCR(0x000, 1));
++	push(&j, SYNC_COND_OP_DONE << 8 | t->syncpt);
++
++	return submit(t, &j, fence);
++}
++
++int t2d_wait(struct t2d *t, uint32_t fence, int timeout_ms)
++{
++	struct drm_tegra_syncpoint_wait w = { .id = t->syncpt, .threshold = fence };
++	struct timespec now;
++	int r;
++
++	clock_gettime(CLOCK_MONOTONIC, &now);
++	w.timeout_ns = (int64_t)now.tv_sec * 1000000000 + now.tv_nsec +
++		       (int64_t)timeout_ms * 1000000;
++	r = xioctl(t->fd, DRM_IOCTL_TEGRA_SYNCPOINT_WAIT, &w);
++	/* host1x reports a timeout as EAGAIN */
++	return r == -EAGAIN ? -ETIMEDOUT : r;
++}
+diff --git a/client/Wayland/tegra/tegra2d.h b/client/Wayland/tegra/tegra2d.h
+new file mode 100644
+index 0000000..ab44a16
+--- /dev/null
++++ b/client/Wayland/tegra/tegra2d.h
+@@ -0,0 +1,77 @@
++/* SPDX-License-Identifier: MIT */
++/*
++ * YUV 4:2:0 to RGB conversion and scaling on the Tegra 20 GR2D stretch blit
++ * engine, between dma-bufs, through the Tegra DRM channel UAPI. No CPU access
++ * to pixels: sources are imported dma-bufs (e.g. tegra-vde frames), targets
++ * are Tegra GEM buffers exported as dma-bufs (e.g. for linux-dmabuf).
++ */
++#ifndef TEGRA2D_H
++#define TEGRA2D_H
++
++#include <stdint.h>
++
++struct t2d;
++
++/* A buffer GR2D can address: a GEM handle mapped on the 2D channel. */
++struct t2d_bo {
++	uint32_t handle;
++	uint32_t mapping;
++	uint64_t size;
++};
++
++/* An XRGB8888 target, pitch round_up(width * 4, 64), exported as dma-buf. */
++struct t2d_rgb {
++	struct t2d_bo bo;
++	int fd;
++	uint32_t width, height, pitch;
++};
++
++/* A planar YUV 4:2:0 source: Y, U and V, each in its own or a shared bo. */
++struct t2d_yuv {
++	const struct t2d_bo *bo[3];
++	uint32_t offset[3];
++	uint32_t pitch[3];
++	uint32_t width, height;
++};
++
++/* Color matrix of the source. */
++enum t2d_csc {
++	T2D_CSC_BT709_FULL,	/* RDP AVC420, as FreeRDP's own client */
++	T2D_CSC_BT601_LIMITED,
++	T2D_CSC_BT709_LIMITED,
++};
++
++/* Opens the first Tegra render node, or `node`. NULL on failure (errno). */
++struct t2d *t2d_open(const char *node);
++void t2d_close(struct t2d *t);
++
++int t2d_rgb_create(struct t2d *t, uint32_t width, uint32_t height,
++		   struct t2d_rgb *out);
++void t2d_rgb_destroy(struct t2d *t, struct t2d_rgb *rgb);
++
++/*
++ * The bo of a dma-buf, imported and mapped once and cached by GEM handle,
++ * so frames of a decoder's buffer pool cost no ioctls after the first time.
++ * NULL on failure. Stays valid until t2d_close() or t2d_import_flush().
++ */
++const struct t2d_bo *t2d_import(struct t2d *t, int dmabuf_fd);
++void t2d_import_flush(struct t2d *t);
++
++/*
++ * Queues src (the whole picture, cropped to src->width x height) converted
++ * and scaled into the dst rectangle. Returns 0 and the fence to wait for,
++ * or a negative errno.
++ */
++int t2d_yuv420_to_rgb(struct t2d *t, const struct t2d_yuv *src,
++		      enum t2d_csc csc, const struct t2d_rgb *dst,
++		      uint32_t dx, uint32_t dy, uint32_t dw, uint32_t dh,
++		      uint32_t *fence);
++
++/* Queues a copy of src into dst, both the same size. */
++int t2d_rgb_copy(struct t2d *t, const struct t2d_rgb *src,
++		 const struct t2d_rgb *dst, uint32_t *fence);
++
++/* Waits for a fence; 0, -ETIMEDOUT or another negative errno. */
++int t2d_wait(struct t2d *t, uint32_t fence, int timeout_ms);
++
++#endif
+diff --git a/client/Wayland/tegra/tegra_drm.h b/client/Wayland/tegra/tegra_drm.h
+new file mode 100644
+index 0000000..e1d3076
+--- /dev/null
++++ b/client/Wayland/tegra/tegra_drm.h
+@@ -0,0 +1,1182 @@
++/* SPDX-License-Identifier: MIT */
++/* Copyright (c) 2012-2020 NVIDIA Corporation */
++
++#ifndef _UAPI_TEGRA_DRM_H_
++#define _UAPI_TEGRA_DRM_H_
++
++#include "drm.h"
++
++#if defined(__cplusplus)
++extern "C" {
++#endif
++
++/* Tegra DRM legacy UAPI. Only enabled with STAGING */
++
++#define DRM_TEGRA_GEM_CREATE_TILED     (1 << 0)
++#define DRM_TEGRA_GEM_CREATE_BOTTOM_UP (1 << 1)
++
++/**
++ * struct drm_tegra_gem_create - parameters for the GEM object creation IOCTL
++ */
++struct drm_tegra_gem_create {
++	/**
++	 * @size:
++	 *
++	 * The size, in bytes, of the buffer object to be created.
++	 */
++	__u64 size;
++
++	/**
++	 * @flags:
++	 *
++	 * A bitmask of flags that influence the creation of GEM objects:
++	 *
++	 * DRM_TEGRA_GEM_CREATE_TILED
++	 *   Use the 16x16 tiling format for this buffer.
++	 *
++	 * DRM_TEGRA_GEM_CREATE_BOTTOM_UP
++	 *   The buffer has a bottom-up layout.
++	 */
++	__u32 flags;
++
++	/**
++	 * @handle:
++	 *
++	 * The handle of the created GEM object. Set by the kernel upon
++	 * successful completion of the IOCTL.
++	 */
++	__u32 handle;
++};
++
++/**
++ * struct drm_tegra_gem_mmap - parameters for the GEM mmap IOCTL
++ */
++struct drm_tegra_gem_mmap {
++	/**
++	 * @handle:
++	 *
++	 * Handle of the GEM object to obtain an mmap offset for.
++	 */
++	__u32 handle;
++
++	/**
++	 * @pad:
++	 *
++	 * Structure padding that may be used in the future. Must be 0.
++	 */
++	__u32 pad;
++
++	/**
++	 * @offset:
++	 *
++	 * The mmap offset for the given GEM object. Set by the kernel upon
++	 * successful completion of the IOCTL.
++	 */
++	__u64 offset;
++};
++
++/**
++ * struct drm_tegra_syncpt_read - parameters for the read syncpoint IOCTL
++ */
++struct drm_tegra_syncpt_read {
++	/**
++	 * @id:
++	 *
++	 * ID of the syncpoint to read the current value from.
++	 */
++	__u32 id;
++
++	/**
++	 * @value:
++	 *
++	 * The current syncpoint value. Set by the kernel upon successful
++	 * completion of the IOCTL.
++	 */
++	__u32 value;
++};
++
++/**
++ * struct drm_tegra_syncpt_incr - parameters for the increment syncpoint IOCTL
++ */
++struct drm_tegra_syncpt_incr {
++	/**
++	 * @id:
++	 *
++	 * ID of the syncpoint to increment.
++	 */
++	__u32 id;
++
++	/**
++	 * @pad:
++	 *
++	 * Structure padding that may be used in the future. Must be 0.
++	 */
++	__u32 pad;
++};
++
++/**
++ * struct drm_tegra_syncpt_wait - parameters for the wait syncpoint IOCTL
++ */
++struct drm_tegra_syncpt_wait {
++	/**
++	 * @id:
++	 *
++	 * ID of the syncpoint to wait on.
++	 */
++	__u32 id;
++
++	/**
++	 * @thresh:
++	 *
++	 * Threshold value for which to wait.
++	 */
++	__u32 thresh;
++
++	/**
++	 * @timeout:
++	 *
++	 * Timeout, in milliseconds, to wait.
++	 */
++	__u32 timeout;
++
++	/**
++	 * @value:
++	 *
++	 * The new syncpoint value after the wait. Set by the kernel upon
++	 * successful completion of the IOCTL.
++	 */
++	__u32 value;
++};
++
++#define DRM_TEGRA_NO_TIMEOUT	(0xffffffff)
++
++/**
++ * struct drm_tegra_open_channel - parameters for the open channel IOCTL
++ */
++struct drm_tegra_open_channel {
++	/**
++	 * @client:
++	 *
++	 * The client ID for this channel.
++	 */
++	__u32 client;
++
++	/**
++	 * @pad:
++	 *
++	 * Structure padding that may be used in the future. Must be 0.
++	 */
++	__u32 pad;
++
++	/**
++	 * @context:
++	 *
++	 * The application context of this channel. Set by the kernel upon
++	 * successful completion of the IOCTL. This context needs to be passed
++	 * to the DRM_TEGRA_CHANNEL_CLOSE or the DRM_TEGRA_SUBMIT IOCTLs.
++	 */
++	__u64 context;
++};
++
++/**
++ * struct drm_tegra_close_channel - parameters for the close channel IOCTL
++ */
++struct drm_tegra_close_channel {
++	/**
++	 * @context:
++	 *
++	 * The application context of this channel. This is obtained from the
++	 * DRM_TEGRA_OPEN_CHANNEL IOCTL.
++	 */
++	__u64 context;
++};
++
++/**
++ * struct drm_tegra_get_syncpt - parameters for the get syncpoint IOCTL
++ */
++struct drm_tegra_get_syncpt {
++	/**
++	 * @context:
++	 *
++	 * The application context identifying the channel for which to obtain
++	 * the syncpoint ID.
++	 */
++	__u64 context;
++
++	/**
++	 * @index:
++	 *
++	 * Index of the client syncpoint for which to obtain the ID.
++	 */
++	__u32 index;
++
++	/**
++	 * @id:
++	 *
++	 * The ID of the given syncpoint. Set by the kernel upon successful
++	 * completion of the IOCTL.
++	 */
++	__u32 id;
++};
++
++/**
++ * struct drm_tegra_get_syncpt_base - parameters for the get wait base IOCTL
++ */
++struct drm_tegra_get_syncpt_base {
++	/**
++	 * @context:
++	 *
++	 * The application context identifying for which channel to obtain the
++	 * wait base.
++	 */
++	__u64 context;
++
++	/**
++	 * @syncpt:
++	 *
++	 * ID of the syncpoint for which to obtain the wait base.
++	 */
++	__u32 syncpt;
++
++	/**
++	 * @id:
++	 *
++	 * The ID of the wait base corresponding to the client syncpoint. Set
++	 * by the kernel upon successful completion of the IOCTL.
++	 */
++	__u32 id;
++};
++
++/**
++ * struct drm_tegra_syncpt - syncpoint increment operation
++ */
++struct drm_tegra_syncpt {
++	/**
++	 * @id:
++	 *
++	 * ID of the syncpoint to operate on.
++	 */
++	__u32 id;
++
++	/**
++	 * @incrs:
++	 *
++	 * Number of increments to perform for the syncpoint.
++	 */
++	__u32 incrs;
++};
++
++/**
++ * struct drm_tegra_cmdbuf - structure describing a command buffer
++ */
++struct drm_tegra_cmdbuf {
++	/**
++	 * @handle:
++	 *
++	 * Handle to a GEM object containing the command buffer.
++	 */
++	__u32 handle;
++
++	/**
++	 * @offset:
++	 *
++	 * Offset, in bytes, into the GEM object identified by @handle at
++	 * which the command buffer starts.
++	 */
++	__u32 offset;
++
++	/**
++	 * @words:
++	 *
++	 * Number of 32-bit words in this command buffer.
++	 */
++	__u32 words;
++
++	/**
++	 * @pad:
++	 *
++	 * Structure padding that may be used in the future. Must be 0.
++	 */
++	__u32 pad;
++};
++
++/**
++ * struct drm_tegra_reloc - GEM object relocation structure
++ */
++struct drm_tegra_reloc {
++	/** @cmdbuf: cmd information */
++	struct {
++		/**
++		 * @cmdbuf.handle:
++		 *
++		 * Handle to the GEM object containing the command buffer for
++		 * which to perform this GEM object relocation.
++		 */
++		__u32 handle;
++
++		/**
++		 * @cmdbuf.offset:
++		 *
++		 * Offset, in bytes, into the command buffer at which to
++		 * insert the relocated address.
++		 */
++		__u32 offset;
++	} cmdbuf;
++	/** @target: relocate target information */
++	struct {
++		/**
++		 * @target.handle:
++		 *
++		 * Handle to the GEM object to be relocated.
++		 */
++		__u32 handle;
++
++		/**
++		 * @target.offset:
++		 *
++		 * Offset, in bytes, into the target GEM object at which the
++		 * relocated data starts.
++		 */
++		__u32 offset;
++	} target;
++
++	/**
++	 * @shift:
++	 *
++	 * The number of bits by which to shift relocated addresses.
++	 */
++	__u32 shift;
++
++	/**
++	 * @pad:
++	 *
++	 * Structure padding that may be used in the future. Must be 0.
++	 */
++	__u32 pad;
++};
++
++/**
++ * struct drm_tegra_waitchk - wait check structure
++ */
++struct drm_tegra_waitchk {
++	/**
++	 * @handle:
++	 *
++	 * Handle to the GEM object containing a command stream on which to
++	 * perform the wait check.
++	 */
++	__u32 handle;
++
++	/**
++	 * @offset:
++	 *
++	 * Offset, in bytes, of the location in the command stream to perform
++	 * the wait check on.
++	 */
++	__u32 offset;
++
++	/**
++	 * @syncpt:
++	 *
++	 * ID of the syncpoint to wait check.
++	 */
++	__u32 syncpt;
++
++	/**
++	 * @thresh:
++	 *
++	 * Threshold value for which to check.
++	 */
++	__u32 thresh;
++};
++
++/**
++ * struct drm_tegra_submit - job submission structure
++ */
++struct drm_tegra_submit {
++	/**
++	 * @context:
++	 *
++	 * The application context identifying the channel to use for the
++	 * execution of this job.
++	 */
++	__u64 context;
++
++	/**
++	 * @num_syncpts:
++	 *
++	 * The number of syncpoints operated on by this job. This defines the
++	 * length of the array pointed to by @syncpts.
++	 */
++	__u32 num_syncpts;
++
++	/**
++	 * @num_cmdbufs:
++	 *
++	 * The number of command buffers to execute as part of this job. This
++	 * defines the length of the array pointed to by @cmdbufs.
++	 */
++	__u32 num_cmdbufs;
++
++	/**
++	 * @num_relocs:
++	 *
++	 * The number of relocations to perform before executing this job.
++	 * This defines the length of the array pointed to by @relocs.
++	 */
++	__u32 num_relocs;
++
++	/**
++	 * @num_waitchks:
++	 *
++	 * The number of wait checks to perform as part of this job. This
++	 * defines the length of the array pointed to by @waitchks.
++	 */
++	__u32 num_waitchks;
++
++	/**
++	 * @waitchk_mask:
++	 *
++	 * Bitmask of valid wait checks.
++	 */
++	__u32 waitchk_mask;
++
++	/**
++	 * @timeout:
++	 *
++	 * Timeout, in milliseconds, before this job is cancelled.
++	 */
++	__u32 timeout;
++
++	/**
++	 * @syncpts:
++	 *
++	 * A pointer to an array of &struct drm_tegra_syncpt structures that
++	 * specify the syncpoint operations performed as part of this job.
++	 * The number of elements in the array must be equal to the value
++	 * given by @num_syncpts.
++	 */
++	__u64 syncpts;
++
++	/**
++	 * @cmdbufs:
++	 *
++	 * A pointer to an array of &struct drm_tegra_cmdbuf structures that
++	 * define the command buffers to execute as part of this job. The
++	 * number of elements in the array must be equal to the value given
++	 * by @num_syncpts.
++	 */
++	__u64 cmdbufs;
++
++	/**
++	 * @relocs:
++	 *
++	 * A pointer to an array of &struct drm_tegra_reloc structures that
++	 * specify the relocations that need to be performed before executing
++	 * this job. The number of elements in the array must be equal to the
++	 * value given by @num_relocs.
++	 */
++	__u64 relocs;
++
++	/**
++	 * @waitchks:
++	 *
++	 * A pointer to an array of &struct drm_tegra_waitchk structures that
++	 * specify the wait checks to be performed while executing this job.
++	 * The number of elements in the array must be equal to the value
++	 * given by @num_waitchks.
++	 */
++	__u64 waitchks;
++
++	/**
++	 * @fence:
++	 *
++	 * The threshold of the syncpoint associated with this job after it
++	 * has been completed. Set by the kernel upon successful completion of
++	 * the IOCTL. This can be used with the DRM_TEGRA_SYNCPT_WAIT IOCTL to
++	 * wait for this job to be finished.
++	 */
++	__u32 fence;
++
++	/**
++	 * @reserved:
++	 *
++	 * This field is reserved for future use. Must be 0.
++	 */
++	__u32 reserved[5];
++};
++
++#define DRM_TEGRA_GEM_TILING_MODE_PITCH 0
++#define DRM_TEGRA_GEM_TILING_MODE_TILED 1
++#define DRM_TEGRA_GEM_TILING_MODE_BLOCK 2
++
++/**
++ * struct drm_tegra_gem_set_tiling - parameters for the set tiling IOCTL
++ */
++struct drm_tegra_gem_set_tiling {
++	/**
++	 * @handle:
++	 *
++	 * Handle to the GEM object for which to set the tiling parameters.
++	 */
++	__u32 handle;
++
++	/**
++	 * @mode:
++	 *
++	 * The tiling mode to set. Must be one of:
++	 *
++	 * DRM_TEGRA_GEM_TILING_MODE_PITCH
++	 *   pitch linear format
++	 *
++	 * DRM_TEGRA_GEM_TILING_MODE_TILED
++	 *   16x16 tiling format
++	 *
++	 * DRM_TEGRA_GEM_TILING_MODE_BLOCK
++	 *   16Bx2 tiling format
++	 */
++	__u32 mode;
++
++	/**
++	 * @value:
++	 *
++	 * The value to set for the tiling mode parameter.
++	 */
++	__u32 value;
++
++	/**
++	 * @pad:
++	 *
++	 * Structure padding that may be used in the future. Must be 0.
++	 */
++	__u32 pad;
++};
++
++/**
++ * struct drm_tegra_gem_get_tiling - parameters for the get tiling IOCTL
++ */
++struct drm_tegra_gem_get_tiling {
++	/**
++	 * @handle:
++	 *
++	 * Handle to the GEM object for which to query the tiling parameters.
++	 */
++	__u32 handle;
++
++	/**
++	 * @mode:
++	 *
++	 * The tiling mode currently associated with the GEM object. Set by
++	 * the kernel upon successful completion of the IOCTL.
++	 */
++	__u32 mode;
++
++	/**
++	 * @value:
++	 *
++	 * The tiling mode parameter currently associated with the GEM object.
++	 * Set by the kernel upon successful completion of the IOCTL.
++	 */
++	__u32 value;
++
++	/**
++	 * @pad:
++	 *
++	 * Structure padding that may be used in the future. Must be 0.
++	 */
++	__u32 pad;
++};
++
++#define DRM_TEGRA_GEM_BOTTOM_UP		(1 << 0)
++#define DRM_TEGRA_GEM_FLAGS		(DRM_TEGRA_GEM_BOTTOM_UP)
++
++/**
++ * struct drm_tegra_gem_set_flags - parameters for the set flags IOCTL
++ */
++struct drm_tegra_gem_set_flags {
++	/**
++	 * @handle:
++	 *
++	 * Handle to the GEM object for which to set the flags.
++	 */
++	__u32 handle;
++
++	/**
++	 * @flags:
++	 *
++	 * The flags to set for the GEM object.
++	 */
++	__u32 flags;
++};
++
++/**
++ * struct drm_tegra_gem_get_flags - parameters for the get flags IOCTL
++ */
++struct drm_tegra_gem_get_flags {
++	/**
++	 * @handle:
++	 *
++	 * Handle to the GEM object for which to query the flags.
++	 */
++	__u32 handle;
++
++	/**
++	 * @flags:
++	 *
++	 * The flags currently associated with the GEM object. Set by the
++	 * kernel upon successful completion of the IOCTL.
++	 */
++	__u32 flags;
++};
++
++#define DRM_TEGRA_GEM_CREATE		0x00
++#define DRM_TEGRA_GEM_MMAP		0x01
++#define DRM_TEGRA_SYNCPT_READ		0x02
++#define DRM_TEGRA_SYNCPT_INCR		0x03
++#define DRM_TEGRA_SYNCPT_WAIT		0x04
++#define DRM_TEGRA_OPEN_CHANNEL	        0x05
++#define DRM_TEGRA_CLOSE_CHANNEL	        0x06
++#define DRM_TEGRA_GET_SYNCPT		0x07
++#define DRM_TEGRA_SUBMIT		0x08
++#define DRM_TEGRA_GET_SYNCPT_BASE	0x09
++#define DRM_TEGRA_GEM_SET_TILING	0x0a
++#define DRM_TEGRA_GEM_GET_TILING	0x0b
++#define DRM_TEGRA_GEM_SET_FLAGS		0x0c
++#define DRM_TEGRA_GEM_GET_FLAGS		0x0d
++
++#define DRM_IOCTL_TEGRA_GEM_CREATE DRM_IOWR(DRM_COMMAND_BASE + DRM_TEGRA_GEM_CREATE, struct drm_tegra_gem_create)
++#define DRM_IOCTL_TEGRA_GEM_MMAP DRM_IOWR(DRM_COMMAND_BASE + DRM_TEGRA_GEM_MMAP, struct drm_tegra_gem_mmap)
++#define DRM_IOCTL_TEGRA_SYNCPT_READ DRM_IOWR(DRM_COMMAND_BASE + DRM_TEGRA_SYNCPT_READ, struct drm_tegra_syncpt_read)
++#define DRM_IOCTL_TEGRA_SYNCPT_INCR DRM_IOWR(DRM_COMMAND_BASE + DRM_TEGRA_SYNCPT_INCR, struct drm_tegra_syncpt_incr)
++#define DRM_IOCTL_TEGRA_SYNCPT_WAIT DRM_IOWR(DRM_COMMAND_BASE + DRM_TEGRA_SYNCPT_WAIT, struct drm_tegra_syncpt_wait)
++#define DRM_IOCTL_TEGRA_OPEN_CHANNEL DRM_IOWR(DRM_COMMAND_BASE + DRM_TEGRA_OPEN_CHANNEL, struct drm_tegra_open_channel)
++#define DRM_IOCTL_TEGRA_CLOSE_CHANNEL DRM_IOWR(DRM_COMMAND_BASE + DRM_TEGRA_CLOSE_CHANNEL, struct drm_tegra_close_channel)
++#define DRM_IOCTL_TEGRA_GET_SYNCPT DRM_IOWR(DRM_COMMAND_BASE + DRM_TEGRA_GET_SYNCPT, struct drm_tegra_get_syncpt)
++#define DRM_IOCTL_TEGRA_SUBMIT DRM_IOWR(DRM_COMMAND_BASE + DRM_TEGRA_SUBMIT, struct drm_tegra_submit)
++#define DRM_IOCTL_TEGRA_GET_SYNCPT_BASE DRM_IOWR(DRM_COMMAND_BASE + DRM_TEGRA_GET_SYNCPT_BASE, struct drm_tegra_get_syncpt_base)
++#define DRM_IOCTL_TEGRA_GEM_SET_TILING DRM_IOWR(DRM_COMMAND_BASE + DRM_TEGRA_GEM_SET_TILING, struct drm_tegra_gem_set_tiling)
++#define DRM_IOCTL_TEGRA_GEM_GET_TILING DRM_IOWR(DRM_COMMAND_BASE + DRM_TEGRA_GEM_GET_TILING, struct drm_tegra_gem_get_tiling)
++#define DRM_IOCTL_TEGRA_GEM_SET_FLAGS DRM_IOWR(DRM_COMMAND_BASE + DRM_TEGRA_GEM_SET_FLAGS, struct drm_tegra_gem_set_flags)
++#define DRM_IOCTL_TEGRA_GEM_GET_FLAGS DRM_IOWR(DRM_COMMAND_BASE + DRM_TEGRA_GEM_GET_FLAGS, struct drm_tegra_gem_get_flags)
++
++/* New Tegra DRM UAPI */
++
++/*
++ * Reported by the driver in the `capabilities` field.
++ *
++ * DRM_TEGRA_CHANNEL_CAP_CACHE_COHERENT: If set, the engine is cache coherent
++ * with regard to the system memory.
++ */
++#define DRM_TEGRA_CHANNEL_CAP_CACHE_COHERENT (1 << 0)
++
++/*
++ * DRM_TEGRA_CHANNEL_CAP_SYNCOBJS: If set, DRM_IOCTL_TEGRA_CHANNEL_SUBMIT
++ * takes the `syncobj_waits_ptr` and `syncobj_signals_ptr` arrays. Kernels
++ * without it ignore them.
++ */
++#define DRM_TEGRA_CHANNEL_CAP_SYNCOBJS (1 << 1)
++
++struct drm_tegra_channel_open {
++	/**
++	 * @host1x_class: [in]
++	 *
++	 * Host1x class of the engine that will be programmed using this
++	 * channel.
++	 */
++	__u32 host1x_class;
++
++	/**
++	 * @flags: [in]
++	 *
++	 * Flags.
++	 */
++	__u32 flags;
++
++	/**
++	 * @context: [out]
++	 *
++	 * Opaque identifier corresponding to the opened channel.
++	 */
++	__u32 context;
++
++	/**
++	 * @version: [out]
++	 *
++	 * Version of the engine hardware. This can be used by userspace
++	 * to determine how the engine needs to be programmed.
++	 */
++	__u32 version;
++
++	/**
++	 * @capabilities: [out]
++	 *
++	 * Flags describing the hardware capabilities.
++	 */
++	__u32 capabilities;
++	__u32 padding;
++};
++
++struct drm_tegra_channel_close {
++	/**
++	 * @context: [in]
++	 *
++	 * Identifier of the channel to close.
++	 */
++	__u32 context;
++	__u32 padding;
++};
++
++/*
++ * Mapping flags that can be used to influence how the mapping is created.
++ *
++ * DRM_TEGRA_CHANNEL_MAP_READ: create mapping that allows HW read access
++ * DRM_TEGRA_CHANNEL_MAP_WRITE: create mapping that allows HW write access
++ */
++#define DRM_TEGRA_CHANNEL_MAP_READ  (1 << 0)
++#define DRM_TEGRA_CHANNEL_MAP_WRITE (1 << 1)
++#define DRM_TEGRA_CHANNEL_MAP_READ_WRITE (DRM_TEGRA_CHANNEL_MAP_READ | \
++					  DRM_TEGRA_CHANNEL_MAP_WRITE)
++
++struct drm_tegra_channel_map {
++	/**
++	 * @context: [in]
++	 *
++	 * Identifier of the channel to which make memory available for.
++	 */
++	__u32 context;
++
++	/**
++	 * @handle: [in]
++	 *
++	 * GEM handle of the memory to map.
++	 */
++	__u32 handle;
++
++	/**
++	 * @flags: [in]
++	 *
++	 * Flags.
++	 */
++	__u32 flags;
++
++	/**
++	 * @mapping: [out]
++	 *
++	 * Identifier corresponding to the mapping, to be used for
++	 * relocations or unmapping later.
++	 */
++	__u32 mapping;
++
++	/**
++	 * @iova: [out]
++	 *
++	 * Address of the memory for the channel's engine.
++	 *
++	 * HORRIBLE WORKAROUND, NOT FOR UPSTREAM: this exists only so that a
++	 * translation layer for NVIDIA's binary Tegra20 userspace driver can
++	 * hand it real addresses, which the driver writes into memory that the
++	 * engines fetch from (fragment sequencer command lists), where nothing
++	 * relocates them. Without an IOMMU it is a physical address. Userspace
++	 * must never need this; the binary driver is to be replaced.
++	 */
++	__u64 iova;
++};
++
++struct drm_tegra_channel_unmap {
++	/**
++	 * @context: [in]
++	 *
++	 * Channel identifier of the channel to unmap memory from.
++	 */
++	__u32 context;
++
++	/**
++	 * @mapping: [in]
++	 *
++	 * Mapping identifier of the memory mapping to unmap.
++	 */
++	__u32 mapping;
++};
++
++/* Submission */
++
++/**
++ * define DRM_TEGRA_SUBMIT_RELOC_SECTOR_LAYOUT - \
++ *    Select sector layout swizzling for in-memory buffers.
++ *
++ * Specify that bit 39 of the patched-in address should be set to switch
++ * swizzling between Tegra and non-Tegra sector layout on systems that store
++ * surfaces in system memory in non-Tegra sector layout.
++ */
++#define DRM_TEGRA_SUBMIT_RELOC_SECTOR_LAYOUT (1 << 0)
++
++/*
++ * The job only reads the buffer. Jobs add their fence to the reservation
++ * objects of the shared (exported or imported) buffers they use, as a write
++ * unless all of their bufs of a buffer have this flag or it is mapped for
++ * reading only. Jobs don't wait for the fences there.
++ */
++#define DRM_TEGRA_SUBMIT_BUF_READ_ONLY (1 << 1)
++
++struct drm_tegra_submit_buf {
++	/**
++	 * @mapping: [in]
++	 *
++	 * Identifier of the mapping to use in the submission.
++	 */
++	__u32 mapping;
++
++	/**
++	 * @flags: [in]
++	 *
++	 * Flags.
++	 */
++	__u32 flags;
++
++	/**
++	 * Information for relocation patching.
++	 */
++	struct {
++		/**
++		 * @target_offset: [in]
++		 *
++		 * Offset from the start of the mapping of the data whose
++		 * address is to be patched into the gather.
++		 */
++		__u64 target_offset;
++
++		/**
++		 * @gather_offset_words: [in]
++		 *
++		 * Offset in words from the start of the gather data to
++		 * where the address should be patched into.
++		 */
++		__u32 gather_offset_words;
++
++		/**
++		 * @shift: [in]
++		 *
++		 * Number of bits the address should be shifted right before
++		 * patching in.
++		 */
++		__u32 shift;
++	} reloc;
++};
++
++/**
++ * define DRM_TEGRA_SUBMIT_CMD_GATHER_UPTR - \
++ *    Execute Host1x opcodes from user pointer.
++ *
++ * Execute `words` words of Host1x opcodes specified in the `gather_data_ptr`
++ * buffer. Each GATHER_UPTR command uses successive words from the buffer.
++ */
++#define DRM_TEGRA_SUBMIT_CMD_GATHER_UPTR		0
++
++/**
++ * define DRM_TEGRA_SUBMIT_CMD_WAIT_SYNCPT - \
++ *    Wait for syncpoint (absolute).
++ *
++ * Wait for a syncpoint to reach a value before continuing with further
++ * commands.
++ */
++#define DRM_TEGRA_SUBMIT_CMD_WAIT_SYNCPT		1
++
++/**
++ * define DRM_TEGRA_SUBMIT_CMD_WAIT_SYNCPT_RELATIVE - \
++ *    Wait for syncpoint (relative).
++ *
++ * Wait for a syncpoint to reach a value before continuing with further
++ * commands. The threshold is calculated relative to the start of the job.
++ */
++#define DRM_TEGRA_SUBMIT_CMD_WAIT_SYNCPT_RELATIVE	2
++
++struct drm_tegra_submit_cmd_gather_uptr {
++	__u32 words;
++	__u32 reserved[3];
++};
++
++struct drm_tegra_submit_cmd_wait_syncpt {
++	__u32 id;
++	__u32 value;
++	__u32 reserved[2];
++};
++
++struct drm_tegra_submit_cmd {
++	/**
++	 * @type: [in]
++	 *
++	 * Command type to execute. One of the DRM_TEGRA_SUBMIT_CMD*
++	 * defines.
++	 */
++	__u32 type;
++
++	/**
++	 * @flags: [in]
++	 *
++	 * Flags.
++	 */
++	__u32 flags;
++
++	union {
++		struct drm_tegra_submit_cmd_gather_uptr gather_uptr;
++		struct drm_tegra_submit_cmd_wait_syncpt wait_syncpt;
++		__u32 reserved[4];
++	};
++};
++
++struct drm_tegra_submit_syncpt {
++	/**
++	 * @id: [in]
++	 *
++	 * ID of the syncpoint that the job will increment.
++	 */
++	__u32 id;
++
++	/**
++	 * @flags: [in]
++	 *
++	 * Flags.
++	 */
++	__u32 flags;
++
++	/**
++	 * @increments: [in]
++	 *
++	 * Number of times the job will increment this syncpoint.
++	 */
++	__u32 increments;
++
++	/**
++	 * @value: [out]
++	 *
++	 * Value the syncpoint will have once the job has completed all
++	 * its specified syncpoint increments.
++	 *
++	 * Note that the kernel may increment the syncpoint before or after
++	 * the job. These increments are not reflected in this field.
++	 *
++	 * If the job hangs or times out, not all of the increments may
++	 * get executed.
++	 */
++	__u32 value;
++};
++
++/**
++ * struct drm_tegra_submit_syncobj - a syncobj a job waits for or signals
++ */
++struct drm_tegra_submit_syncobj {
++	/**
++	 * @handle: [in]
++	 *
++	 * Handle of the syncobj.
++	 */
++	__u32 handle;
++
++	/**
++	 * @flags: [in]
++	 *
++	 * Must be zero.
++	 */
++	__u32 flags;
++
++	/**
++	 * @point: [in]
++	 *
++	 * Point on the syncobj's timeline, or zero for a binary syncobj. A
++	 * wait at zero on a timeline syncobj waits for its latest point.
++	 */
++	__u64 point;
++};
++
++struct drm_tegra_channel_submit {
++	/**
++	 * @context: [in]
++	 *
++	 * Identifier of the channel to submit this job to.
++	 */
++	__u32 context;
++
++	/**
++	 * @num_bufs: [in]
++	 *
++	 * Number of elements in the `bufs_ptr` array.
++	 */
++	__u32 num_bufs;
++
++	/**
++	 * @num_cmds: [in]
++	 *
++	 * Number of elements in the `cmds_ptr` array.
++	 */
++	__u32 num_cmds;
++
++	/**
++	 * @gather_data_words: [in]
++	 *
++	 * Number of 32-bit words in the `gather_data_ptr` array.
++	 */
++	__u32 gather_data_words;
++
++	/**
++	 * @bufs_ptr: [in]
++	 *
++	 * Pointer to an array of drm_tegra_submit_buf structures.
++	 */
++	__u64 bufs_ptr;
++
++	/**
++	 * @cmds_ptr: [in]
++	 *
++	 * Pointer to an array of drm_tegra_submit_cmd structures.
++	 */
++	__u64 cmds_ptr;
++
++	/**
++	 * @gather_data_ptr: [in]
++	 *
++	 * Pointer to an array of Host1x opcodes to be used by GATHER_UPTR
++	 * commands.
++	 */
++	__u64 gather_data_ptr;
++
++	/**
++	 * @syncobj_in: [in]
++	 *
++	 * Handle for DRM syncobj that will be waited for before the job
++	 * executes. Ignored if zero.
++	 */
++	__u32 syncobj_in;
++
++	/**
++	 * @syncobj_out: [in]
++	 *
++	 * Handle for DRM syncobj that will have its fence replaced with
++	 * the job's completion fence. Ignored if zero.
++	 */
++	__u32 syncobj_out;
++
++	/**
++	 * @syncpt_incr: [in,out]
++	 *
++	 * Information about the syncpoint the job will increment.
++	 */
++	struct drm_tegra_submit_syncpt syncpt;
++
++	/**
++	 * @num_syncobj_waits: [in]
++	 *
++	 * Number of elements in the `syncobj_waits_ptr` array.
++	 */
++	__u32 num_syncobj_waits;
++
++	/**
++	 * @num_syncobj_signals: [in]
++	 *
++	 * Number of elements in the `syncobj_signals_ptr` array.
++	 */
++	__u32 num_syncobj_signals;
++
++	/**
++	 * @syncobj_waits_ptr: [in]
++	 *
++	 * Pointer to an array of drm_tegra_submit_syncobj structures, the
++	 * syncobj points that will be waited for before the job executes, in
++	 * addition to `syncobj_in`. Each point must have a fence already.
++	 * Only read if the channel has DRM_TEGRA_CHANNEL_CAP_SYNCOBJS.
++	 */
++	__u64 syncobj_waits_ptr;
++
++	/**
++	 * @syncobj_signals_ptr: [in]
++	 *
++	 * Pointer to an array of drm_tegra_submit_syncobj structures, the
++	 * syncobj points that get the job's completion fence, in addition to
++	 * `syncobj_out`. A binary syncobj has its fence replaced; a timeline
++	 * point is added to its syncobj. Only read if the channel has
++	 * DRM_TEGRA_CHANNEL_CAP_SYNCOBJS.
++	 */
++	__u64 syncobj_signals_ptr;
++};
++
++/*
++ * A virtual syncpoint, bound to a hardware one only while jobs increment or
++ * wait for it, and while waited for from the CPU. Its ID is not below the
++ * number of hardware syncpoints. Jobs use it in their command streams like a
++ * hardware one, in INCR_SYNCPT of any class and the host1x class' syncpoint
++ * waits. Kernels that don't know the flag return a hardware syncpoint.
++ */
++#define DRM_TEGRA_SYNCPOINT_VIRTUAL (1 << 0)
++
++struct drm_tegra_syncpoint_allocate {
++	/**
++	 * @id: [out]
++	 *
++	 * ID of allocated syncpoint.
++	 */
++	__u32 id;
++
++	/**
++	 * @flags: [in]
++	 *
++	 * DRM_TEGRA_SYNCPOINT_* flags.
++	 */
++	__u32 flags;
++};
++
++struct drm_tegra_syncpoint_free {
++	/**
++	 * @id: [in]
++	 *
++	 * ID of syncpoint to free.
++	 */
++	__u32 id;
++	__u32 padding;
++};
++
++struct drm_tegra_syncpoint_wait {
++	/**
++	 * @timeout: [in]
++	 *
++	 * Absolute timestamp at which the wait will time out.
++	 */
++	__s64 timeout_ns;
++
++	/**
++	 * @id: [in]
++	 *
++	 * ID of syncpoint to wait on.
++	 */
++	__u32 id;
++
++	/**
++	 * @threshold: [in]
++	 *
++	 * Threshold to wait for.
++	 */
++	__u32 threshold;
++
++	/**
++	 * @value: [out]
++	 *
++	 * Value of the syncpoint upon wait completion.
++	 */
++	__u32 value;
++
++	__u32 padding;
++};
++
++#define DRM_IOCTL_TEGRA_CHANNEL_OPEN DRM_IOWR(DRM_COMMAND_BASE + 0x10, struct drm_tegra_channel_open)
++#define DRM_IOCTL_TEGRA_CHANNEL_CLOSE DRM_IOWR(DRM_COMMAND_BASE + 0x11, struct drm_tegra_channel_close)
++#define DRM_IOCTL_TEGRA_CHANNEL_MAP DRM_IOWR(DRM_COMMAND_BASE + 0x12, struct drm_tegra_channel_map)
++#define DRM_IOCTL_TEGRA_CHANNEL_UNMAP DRM_IOWR(DRM_COMMAND_BASE + 0x13, struct drm_tegra_channel_unmap)
++#define DRM_IOCTL_TEGRA_CHANNEL_SUBMIT DRM_IOWR(DRM_COMMAND_BASE + 0x14, struct drm_tegra_channel_submit)
++
++#define DRM_IOCTL_TEGRA_SYNCPOINT_ALLOCATE DRM_IOWR(DRM_COMMAND_BASE + 0x20, struct drm_tegra_syncpoint_allocate)
++#define DRM_IOCTL_TEGRA_SYNCPOINT_FREE DRM_IOWR(DRM_COMMAND_BASE + 0x21, struct drm_tegra_syncpoint_free)
++#define DRM_IOCTL_TEGRA_SYNCPOINT_WAIT DRM_IOWR(DRM_COMMAND_BASE + 0x22, struct drm_tegra_syncpoint_wait)
++
++#if defined(__cplusplus)
++}
++#endif
++
++#endif
+diff --git a/client/Wayland/wlf_channels.c b/client/Wayland/wlf_channels.c
+index 3a11407..0a9ea56 100644
+--- a/client/Wayland/wlf_channels.c
++++ b/client/Wayland/wlf_channels.c
+@@ -27,6 +27,9 @@
+ #include "wlf_cliprdr.h"
+ #include "wlf_disp.h"
+ #include "wlfreerdp.h"
++#if defined(WITH_WAYLAND_TEGRA)
++#include "wlf_tegra.h"
++#endif
+ 
+ void wlf_OnChannelConnectedEventHandler(void* context, const ChannelConnectedEventArgs* e)
+ {
+@@ -49,6 +52,12 @@ void wlf_OnChannelConnectedEventHandler(void* context, const ChannelConnectedEve
+ 	{
+ 		wlf_disp_init(wlf->disp, (DispClientContext*)e->pInterface);
+ 	}
++#if defined(WITH_WAYLAND_TEGRA)
++	else if (strcmp(e->name, RDPGFX_DVC_CHANNEL_NAME) == 0 &&
++	         wlf_tegra_gfx_init(wlf, (RdpgfxClientContext*)e->pInterface))
++	{
++	}
++#endif
+ 	else
+ 		freerdp_client_OnChannelConnectedEventHandler(context, e);
+ }
+@@ -74,6 +83,12 @@ void wlf_OnChannelDisconnectedEventHandler(void* context, const ChannelDisconnec
+ 	{
+ 		wlf_disp_uninit(wlf->disp, (DispClientContext*)e->pInterface);
+ 	}
++#if defined(WITH_WAYLAND_TEGRA)
++	else if (strcmp(e->name, RDPGFX_DVC_CHANNEL_NAME) == 0 && wlf->tegra)
++	{
++		wlf_tegra_gfx_uninit(wlf, (RdpgfxClientContext*)e->pInterface);
++	}
++#endif
+ 	else
+ 		freerdp_client_OnChannelDisconnectedEventHandler(context, e);
+ }
+diff --git a/client/Wayland/wlf_tegra.c b/client/Wayland/wlf_tegra.c
+new file mode 100644
+index 0000000..cfe274e
+--- /dev/null
++++ b/client/Wayland/wlf_tegra.c
+@@ -0,0 +1,834 @@
++/**
++ * FreeRDP: A Remote Desktop Protocol Implementation
++ * Wayland Client: RDPGFX AVC420 without the CPU touching pixels, on Tegra 20
++ *
++ * H.264 goes to the V4L2 stateless decoder (tegra-vde) through FFmpeg's
++ * v4l2request hwaccel. The decoded dma-bufs are converted to XRGB8888 by the
++ * GR2D stretch blitter straight into linux-dmabuf buffers, which are attached
++ * to the window's surface. Other RDPGFX codecs are not supported here: the
++ * client asks for AVC420 only, and anything else is logged and dropped.
++ *
++ * Disable with WLF_TEGRA=0 to get the regular software path.
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#include <errno.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include <winpr/synch.h>
++#include <winpr/sysinfo.h>
++
++#include <freerdp/log.h>
++#include <freerdp/client/rdpgfx.h>
++
++#include <libavcodec/avcodec.h>
++#include <libavutil/hwcontext.h>
++#include <libavutil/hwcontext_drm.h>
++
++#include <wayland-client.h>
++
++#include "linux-dmabuf-v1-client-protocol.h"
++#include "tegra/tegra2d.h"
++#include "wlf_tegra.h"
++
++#define TAG CLIENT_TAG("wayland.tegra")
++
++#define DRM_FORMAT_XRGB8888 0x34325258
++#define NBUF 3
++#define MAX_HELD 8 /* decoded frames GR2D still reads before the frame ends */
++
++typedef struct
++{
++	struct t2d_rgb rgb;
++	struct wl_buffer* wl;
++	BOOL busy;
++} wlfTegraBuffer;
++
++typedef struct
++{
++	UINT16 id;
++	UINT32 width;
++	UINT32 height;
++	UINT32 x;
++	UINT32 y;
++	BOOL mapped;
++	AVCodecContext* codec;
++} wlfTegraSurface;
++
++struct wlf_tegra
++{
++	wlfContext* wlf;
++	RdpgfxClientContext* gfx;
++	CRITICAL_SECTION lock;
++
++	struct t2d* t2d;
++	AVBufferRef* hwdev;
++	AVPacket* pkt;
++	BYTE* bits;
++	size_t bits_size;
++
++	struct wl_display* display;
++	struct wl_event_queue* queue;
++	struct wl_registry* registry;
++	struct zwp_linux_dmabuf_v1* dmabuf;
++	struct wl_surface* surface; /* the window's, its events on our queue */
++
++	UINT32 width;
++	UINT32 height;
++	wlfTegraBuffer bufs[NBUF];
++	wlfTegraBuffer* front; /* last committed */
++	wlfTegraBuffer* back;  /* drawn in the current frame */
++	BOOL in_frame;
++	uint32_t fence;
++	BOOL fence_pending;
++	AVFrame* held[MAX_HELD];
++	size_t nheld;
++
++	UINT64 stat_t0;
++	UINT32 stat_frames;
++	UINT32 stat_cmds;
++	UINT64 stat_wait_us;
++	UINT32 dropped[32];
++};
++
++static UINT64 now_us(void)
++{
++	return winpr_GetTickCount64NS() / 1000;
++}
++
++/* Wayland */
++
++static void registry_global(void* data, struct wl_registry* registry, uint32_t name,
++                            const char* iface, uint32_t version)
++{
++	wlfTegra* t = data;
++
++	if (strcmp(iface, zwp_linux_dmabuf_v1_interface.name) == 0 && version >= 3)
++		t->dmabuf = wl_registry_bind(registry, name, &zwp_linux_dmabuf_v1_interface, 3);
++}
++
++static void registry_global_remove(void* data, struct wl_registry* registry, uint32_t name)
++{
++	WINPR_UNUSED(data);
++	WINPR_UNUSED(registry);
++	WINPR_UNUSED(name);
++}
++
++static const struct wl_registry_listener registry_listener = { registry_global,
++	                                                           registry_global_remove };
++
++static void buffer_release(void* data, struct wl_buffer* buffer)
++{
++	wlfTegraBuffer* b = data;
++
++	WINPR_UNUSED(buffer);
++	b->busy = FALSE;
++}
++
++static const struct wl_buffer_listener buffer_listener = { buffer_release };
++
++static void buffers_free(wlfTegra* t)
++{
++	for (size_t i = 0; i < NBUF; i++)
++	{
++		wlfTegraBuffer* b = &t->bufs[i];
++
++		if (b->wl)
++			wl_buffer_destroy(b->wl);
++		if (b->rgb.bo.handle)
++			t2d_rgb_destroy(t->t2d, &b->rgb);
++		memset(b, 0, sizeof(*b));
++		b->rgb.fd = -1;
++	}
++	t->front = t->back = nullptr;
++	t->width = t->height = 0;
++}
++
++static BOOL buffers_alloc(wlfTegra* t, UINT32 width, UINT32 height)
++{
++	buffers_free(t);
++	for (size_t i = 0; i < NBUF; i++)
++	{
++		wlfTegraBuffer* b = &t->bufs[i];
++		struct zwp_linux_buffer_params_v1* params = nullptr;
++		const int r = t2d_rgb_create(t->t2d, width, height, &b->rgb);
++
++		if (r)
++		{
++			WLog_ERR(TAG, "can't allocate a %" PRIu32 "x%" PRIu32 " buffer: %s", width, height,
++			         strerror(-r));
++			buffers_free(t);
++			return FALSE;
++		}
++		params = zwp_linux_dmabuf_v1_create_params(t->dmabuf);
++		zwp_linux_buffer_params_v1_add(params, b->rgb.fd, 0, 0, b->rgb.pitch, 0, 0);
++		b->wl = zwp_linux_buffer_params_v1_create_immed(params, (int32_t)width, (int32_t)height,
++		                                                DRM_FORMAT_XRGB8888, 0);
++		zwp_linux_buffer_params_v1_destroy(params);
++		wl_buffer_add_listener(b->wl, &buffer_listener, b);
++	}
++	t->width = width;
++	t->height = height;
++	wl_display_flush(t->display);
++	WLog_INFO(TAG, "output %" PRIu32 "x%" PRIu32 ", %d dma-buf buffers", width, height, NBUF);
++	return TRUE;
++}
++
++static wlfTegraBuffer* buffer_get(wlfTegra* t)
++{
++	if (wl_display_dispatch_queue_pending(t->display, t->queue) < 0)
++		return nullptr;
++	for (;;)
++	{
++		for (size_t i = 0; i < NBUF; i++)
++			if (!t->bufs[i].busy && &t->bufs[i] != t->front)
++				return &t->bufs[i];
++		/* the front one too, if the compositor already let go of it */
++		if (t->front && !t->front->busy)
++			return t->front;
++		if (wl_display_dispatch_queue(t->display, t->queue) < 0)
++		{
++			WLog_ERR(TAG, "Wayland connection lost");
++			return nullptr;
++		}
++	}
++}
++
++/* GR2D work of the current frame */
++
++static void held_release(wlfTegra* t)
++{
++	for (size_t i = 0; i < t->nheld; i++)
++		av_frame_free(&t->held[i]);
++	t->nheld = 0;
++}
++
++static BOOL fence_wait(wlfTegra* t)
++{
++	BOOL ok = TRUE;
++
++	if (t->fence_pending)
++	{
++		const UINT64 t0 = now_us();
++		const int r = t2d_wait(t->t2d, t->fence, 1000);
++
++		t->stat_wait_us += now_us() - t0;
++		if (r)
++		{
++			WLog_ERR(TAG, "GR2D job didn't finish: %s", strerror(-r));
++			ok = FALSE;
++		}
++		t->fence_pending = FALSE;
++	}
++	held_release(t);
++	return ok;
++}
++
++static void stats(wlfTegra* t)
++{
++	const UINT64 now = now_us();
++
++	t->stat_frames++;
++	if (!t->stat_t0)
++		t->stat_t0 = now;
++	else if (now - t->stat_t0 >= 10000000)
++	{
++		const double s = (double)(now - t->stat_t0) / 1e6;
++
++		WLog_INFO(TAG, "%.1f fps, %.1f commands/s, GR2D wait %.2f ms per frame",
++		          t->stat_frames / s, t->stat_cmds / s,
++		          (double)t->stat_wait_us / 1000 / t->stat_frames);
++		t->stat_t0 = now;
++		t->stat_frames = t->stat_cmds = 0;
++		t->stat_wait_us = 0;
++	}
++}
++
++static BOOL present(wlfTegra* t)
++{
++	wlfTegraBuffer* b = t->back;
++	BOOL ok = fence_wait(t);
++
++	t->back = nullptr;
++	if (!b || !ok)
++		return ok;
++	wl_surface_attach(t->surface, b->wl, 0, 0);
++	wl_surface_damage(t->surface, 0, 0, INT32_MAX, INT32_MAX); /* uwac binds v3 */
++	wl_surface_commit(t->surface);
++	b->busy = TRUE;
++	t->front = b;
++	wl_display_flush(t->display);
++	stats(t);
++	return TRUE;
++}
++
++/* Gets the frame's target, with the last frame's contents unless the first
++ * command replaces all of it. */
++static BOOL frame_target(wlfTegra* t, BOOL covers_all)
++{
++	if (t->back)
++		return TRUE;
++	t->back = buffer_get(t);
++	if (!t->back)
++		return FALSE;
++	if (!covers_all && t->front && t->front != t->back)
++	{
++		const int r = t2d_rgb_copy(t->t2d, &t->front->rgb, &t->back->rgb, &t->fence);
++
++		if (r)
++		{
++			WLog_ERR(TAG, "GR2D copy failed: %s", strerror(-r));
++			return FALSE;
++		}
++		t->fence_pending = TRUE;
++	}
++	return TRUE;
++}
++
++/* Decoding */
++
++static enum AVPixelFormat get_format(AVCodecContext* c, const enum AVPixelFormat* fmts)
++{
++	WINPR_UNUSED(c);
++	for (; *fmts != AV_PIX_FMT_NONE; fmts++)
++		if (*fmts == AV_PIX_FMT_DRM_PRIME)
++			return *fmts;
++	WLog_ERR(TAG, "the decoder can't give DRM PRIME frames");
++	return AV_PIX_FMT_NONE;
++}
++
++static AVCodecContext* decoder_new(wlfTegra* t)
++{
++	const AVCodec* codec = avcodec_find_decoder(AV_CODEC_ID_H264);
++	AVCodecContext* c = codec ? avcodec_alloc_context3(codec) : nullptr;
++
++	if (!c)
++		return nullptr;
++	c->hw_device_ctx = av_buffer_ref(t->hwdev);
++	c->get_format = get_format;
++	c->thread_count = 1;
++	c->flags |= AV_CODEC_FLAG_LOW_DELAY;
++	if (avcodec_open2(c, codec, nullptr) < 0)
++	{
++		WLog_ERR(TAG, "can't open the H.264 decoder");
++		avcodec_free_context(&c);
++	}
++	return c;
++}
++
++static BOOL frame_to_yuv(wlfTegra* t, const AVFrame* f, struct t2d_yuv* yuv)
++{
++	const AVDRMFrameDescriptor* d = (const AVDRMFrameDescriptor*)f->data[0];
++	const AVDRMLayerDescriptor* l = &d->layers[0];
++
++	if (d->nb_layers != 1 || l->nb_planes != 3)
++	{
++		WLog_ERR(TAG, "unexpected frame layout: %d layers, %d planes", d->nb_layers,
++		         l->nb_planes);
++		return FALSE;
++	}
++	for (int p = 0; p < 3; p++)
++	{
++		yuv->bo[p] = t2d_import(t->t2d, d->objects[l->planes[p].object_index].fd);
++		if (!yuv->bo[p])
++		{
++			WLog_ERR(TAG, "can't import a decoded frame: %s", strerror(errno));
++			return FALSE;
++		}
++		yuv->offset[p] = (uint32_t)l->planes[p].offset;
++		yuv->pitch[p] = (uint32_t)l->planes[p].pitch;
++	}
++	yuv->width = (uint32_t)f->width;
++	yuv->height = (uint32_t)f->height;
++	return TRUE;
++}
++
++static UINT avc420(wlfTegra* t, wlfTegraSurface* s, const RDPGFX_SURFACE_COMMAND* cmd)
++{
++	const RDPGFX_AVC420_BITMAP_STREAM* bs = cmd->extra;
++	AVFrame* f = nullptr;
++	int r = 0;
++
++	if (!bs)
++		return ERROR_INVALID_DATA;
++	if (!s->codec && !(s->codec = decoder_new(t)))
++		return ERROR_INTERNAL_ERROR;
++
++	/* FFmpeg reads past the end of packets */
++	if (t->bits_size < bs->length + AV_INPUT_BUFFER_PADDING_SIZE)
++	{
++		BYTE* n = realloc(t->bits, bs->length + AV_INPUT_BUFFER_PADDING_SIZE);
++
++		if (!n)
++			return CHANNEL_RC_NO_MEMORY;
++		t->bits = n;
++		t->bits_size = bs->length + AV_INPUT_BUFFER_PADDING_SIZE;
++	}
++	memcpy(t->bits, bs->data, bs->length);
++	memset(t->bits + bs->length, 0, AV_INPUT_BUFFER_PADDING_SIZE);
++	t->pkt->data = t->bits;
++	t->pkt->size = (int)bs->length;
++
++	r = avcodec_send_packet(s->codec, t->pkt);
++	if (r < 0)
++	{
++		WLog_WARN(TAG, "H.264 decoding failed: %d", r);
++		return CHANNEL_RC_OK; /* the next IDR frame recovers */
++	}
++
++	for (;;)
++	{
++		struct t2d_yuv yuv = WINPR_C_ARRAY_INIT;
++		UINT32 dx = s->x + cmd->left;
++		UINT32 dy = s->y + cmd->top;
++		UINT32 w = cmd->width;
++		UINT32 h = cmd->height;
++		UINT32 dw = 0;
++		UINT32 dh = 0;
++
++		if (!f && !(f = av_frame_alloc()))
++			return CHANNEL_RC_NO_MEMORY;
++		r = avcodec_receive_frame(s->codec, f);
++		if (r < 0)
++			break;
++		if (f->format != AV_PIX_FMT_DRM_PRIME || !frame_to_yuv(t, f, &yuv))
++		{
++			av_frame_unref(f);
++			continue;
++		}
++		/* the picture is the destination rectangle, maybe coded larger */
++		w = MIN(w, yuv.width);
++		h = MIN(h, yuv.height);
++		if (dx >= t->width || dy >= t->height || w < 2 || h < 2)
++		{
++			av_frame_unref(f);
++			continue;
++		}
++		dw = MIN(w, t->width - dx);
++		dh = MIN(h, t->height - dy);
++		/* cut, not scale, what sticks out of the output */
++		yuv.width = dw;
++		yuv.height = dh;
++
++		if (!frame_target(t, dx == 0 && dy == 0 && dw == t->width && dh == t->height))
++		{
++			av_frame_free(&f);
++			return ERROR_INTERNAL_ERROR;
++		}
++		r = t2d_yuv420_to_rgb(t->t2d, &yuv, T2D_CSC_BT709_FULL, &t->back->rgb, dx, dy, dw, dh,
++		                      &t->fence);
++		if (r)
++		{
++			WLog_ERR(TAG, "GR2D conversion failed: %s", strerror(-r));
++			av_frame_free(&f);
++			return ERROR_INTERNAL_ERROR;
++		}
++		t->fence_pending = TRUE;
++		t->stat_cmds++;
++
++		/* the decoder must not reuse the frame while GR2D reads it */
++		if (t->nheld == MAX_HELD && !fence_wait(t))
++		{
++			av_frame_free(&f);
++			return ERROR_INTERNAL_ERROR;
++		}
++		t->held[t->nheld++] = f;
++		f = nullptr;
++	}
++	av_frame_free(&f);
++	return CHANNEL_RC_OK;
++}
++
++/* RDPGFX callbacks, on the channel's thread */
++
++static wlfTegraSurface* surface_get(RdpgfxClientContext* gfx, UINT16 id)
++{
++	WINPR_ASSERT(gfx->GetSurfaceData);
++	return gfx->GetSurfaceData(gfx, id);
++}
++
++static void surface_free(wlfTegra* t, wlfTegraSurface* s)
++{
++	if (!s)
++		return;
++	/* frames of its decoder may still be held for GR2D */
++	fence_wait(t);
++	avcodec_free_context(&s->codec);
++	free(s);
++}
++
++static UINT tegra_ResetGraphics(RdpgfxClientContext* gfx, const RDPGFX_RESET_GRAPHICS_PDU* pdu)
++{
++	wlfTegra* t = gfx->custom;
++	rdpContext* ctx = &t->wlf->common.context;
++	UINT rc = ERROR_INTERNAL_ERROR;
++
++	EnterCriticalSection(&t->lock);
++	fence_wait(t);
++	if (!freerdp_settings_set_uint32(ctx->settings, FreeRDP_DesktopWidth, pdu->width) ||
++	    !freerdp_settings_set_uint32(ctx->settings, FreeRDP_DesktopHeight, pdu->height))
++		goto out;
++	if (!buffers_alloc(t, pdu->width, pdu->height))
++		goto out;
++	rc = CHANNEL_RC_OK;
++out:
++	LeaveCriticalSection(&t->lock);
++
++	/* the gdi buffer (input scaling uses its size), outside our lock */
++	if (rc == CHANNEL_RC_OK && ctx->update->DesktopResize && !ctx->update->DesktopResize(ctx))
++		rc = ERROR_INTERNAL_ERROR;
++	return rc;
++}
++
++static UINT tegra_CreateSurface(RdpgfxClientContext* gfx, const RDPGFX_CREATE_SURFACE_PDU* pdu)
++{
++	wlfTegraSurface* s = calloc(1, sizeof(*s));
++
++	if (!s)
++		return CHANNEL_RC_NO_MEMORY;
++	s->id = pdu->surfaceId;
++	s->width = pdu->width;
++	s->height = pdu->height;
++	WLog_DBG(TAG, "surface %" PRIu16 ": %" PRIu16 "x%" PRIu16, pdu->surfaceId, pdu->width,
++	         pdu->height);
++	return gfx->SetSurfaceData(gfx, pdu->surfaceId, s);
++}
++
++static UINT tegra_DeleteSurface(RdpgfxClientContext* gfx, const RDPGFX_DELETE_SURFACE_PDU* pdu)
++{
++	wlfTegra* t = gfx->custom;
++	wlfTegraSurface* s = surface_get(gfx, pdu->surfaceId);
++
++	EnterCriticalSection(&t->lock);
++	surface_free(t, s);
++	LeaveCriticalSection(&t->lock);
++	return gfx->SetSurfaceData(gfx, pdu->surfaceId, nullptr);
++}
++
++static UINT tegra_MapSurfaceToOutput(RdpgfxClientContext* gfx,
++                                     const RDPGFX_MAP_SURFACE_TO_OUTPUT_PDU* pdu)
++{
++	wlfTegraSurface* s = surface_get(gfx, pdu->surfaceId);
++
++	if (!s)
++		return ERROR_NOT_FOUND;
++	s->x = pdu->outputOriginX;
++	s->y = pdu->outputOriginY;
++	s->mapped = TRUE;
++	return CHANNEL_RC_OK;
++}
++
++static UINT tegra_MapSurfaceToScaledOutput(RdpgfxClientContext* gfx,
++                                           const RDPGFX_MAP_SURFACE_TO_SCALED_OUTPUT_PDU* pdu)
++{
++	const RDPGFX_MAP_SURFACE_TO_OUTPUT_PDU m = { .surfaceId = pdu->surfaceId,
++		                                         .outputOriginX = pdu->outputOriginX,
++		                                         .outputOriginY = pdu->outputOriginY };
++
++	WLog_WARN(TAG, "scaled outputs are shown unscaled");
++	return tegra_MapSurfaceToOutput(gfx, &m);
++}
++
++static UINT tegra_StartFrame(RdpgfxClientContext* gfx, const RDPGFX_START_FRAME_PDU* pdu)
++{
++	wlfTegra* t = gfx->custom;
++
++	WINPR_UNUSED(pdu);
++	t->in_frame = TRUE;
++	return CHANNEL_RC_OK;
++}
++
++static UINT tegra_EndFrame(RdpgfxClientContext* gfx, const RDPGFX_END_FRAME_PDU* pdu)
++{
++	wlfTegra* t = gfx->custom;
++	BOOL ok = FALSE;
++
++	WINPR_UNUSED(pdu);
++	EnterCriticalSection(&t->lock);
++	t->in_frame = FALSE;
++	ok = present(t);
++	LeaveCriticalSection(&t->lock);
++	return ok ? CHANNEL_RC_OK : ERROR_INTERNAL_ERROR;
++}
++
++static void drop(wlfTegra* t, const char* what, UINT32 id)
++{
++	const UINT32 bit = id % 32;
++
++	if (t->dropped[bit] < 3)
++		WLog_WARN(TAG, "%s %" PRIu32 " isn't supported, dropped", what, id);
++	t->dropped[bit]++;
++}
++
++static UINT tegra_SurfaceCommand(RdpgfxClientContext* gfx, const RDPGFX_SURFACE_COMMAND* cmd)
++{
++	wlfTegra* t = gfx->custom;
++	wlfTegraSurface* s = surface_get(gfx, (UINT16)cmd->surfaceId);
++	UINT rc = CHANNEL_RC_OK;
++
++	if (!s)
++		return ERROR_NOT_FOUND;
++	if (cmd->codecId != RDPGFX_CODECID_AVC420)
++	{
++		drop(t, "codec", cmd->codecId);
++		return CHANNEL_RC_OK;
++	}
++	if (!s->mapped)
++		return CHANNEL_RC_OK;
++
++	EnterCriticalSection(&t->lock);
++	rc = avc420(t, s, cmd);
++	if (rc == CHANNEL_RC_OK && !t->in_frame && !present(t))
++		rc = ERROR_INTERNAL_ERROR;
++	LeaveCriticalSection(&t->lock);
++	return rc;
++}
++
++static UINT tegra_SolidFill(RdpgfxClientContext* gfx, const RDPGFX_SOLID_FILL_PDU* pdu)
++{
++	WINPR_UNUSED(pdu);
++	drop(gfx->custom, "command SolidFill", 0);
++	return CHANNEL_RC_OK;
++}
++
++static UINT tegra_SurfaceToSurface(RdpgfxClientContext* gfx,
++                                   const RDPGFX_SURFACE_TO_SURFACE_PDU* pdu)
++{
++	WINPR_UNUSED(pdu);
++	drop(gfx->custom, "command SurfaceToSurface", 1);
++	return CHANNEL_RC_OK;
++}
++
++static UINT tegra_SurfaceToCache(RdpgfxClientContext* gfx, const RDPGFX_SURFACE_TO_CACHE_PDU* pdu)
++{
++	WINPR_UNUSED(pdu);
++	drop(gfx->custom, "command SurfaceToCache", 2);
++	return CHANNEL_RC_OK;
++}
++
++static UINT tegra_CacheToSurface(RdpgfxClientContext* gfx, const RDPGFX_CACHE_TO_SURFACE_PDU* pdu)
++{
++	WINPR_UNUSED(pdu);
++	drop(gfx->custom, "command CacheToSurface", 3);
++	return CHANNEL_RC_OK;
++}
++
++static UINT tegra_CacheImportReply(RdpgfxClientContext* gfx,
++                                   const RDPGFX_CACHE_IMPORT_REPLY_PDU* pdu)
++{
++	WINPR_UNUSED(gfx);
++	WINPR_UNUSED(pdu);
++	return CHANNEL_RC_OK;
++}
++
++static UINT tegra_EvictCacheEntry(RdpgfxClientContext* gfx,
++                                  const RDPGFX_EVICT_CACHE_ENTRY_PDU* pdu)
++{
++	WINPR_UNUSED(gfx);
++	WINPR_UNUSED(pdu);
++	return CHANNEL_RC_OK;
++}
++
++static UINT tegra_DeleteEncodingContext(RdpgfxClientContext* gfx,
++                                        const RDPGFX_DELETE_ENCODING_CONTEXT_PDU* pdu)
++{
++	WINPR_UNUSED(gfx);
++	WINPR_UNUSED(pdu);
++	return CHANNEL_RC_OK;
++}
++
++/* Setup */
++
++BOOL wlf_tegra_wanted(void)
++{
++	const char* env = getenv("WLF_TEGRA");
++	struct t2d* t = nullptr;
++
++	if (env && strcmp(env, "0") == 0)
++		return FALSE;
++	t = t2d_open(nullptr);
++	if (!t)
++		return FALSE;
++	t2d_close(t);
++	return TRUE;
++}
++
++static void tegra_free(wlfTegra* t)
++{
++	if (!t)
++		return;
++	if (t->t2d)
++		fence_wait(t);
++	if (t->t2d)
++		buffers_free(t);
++	if (t->dmabuf)
++		zwp_linux_dmabuf_v1_destroy(t->dmabuf);
++	if (t->registry)
++		wl_registry_destroy(t->registry);
++	if (t->surface)
++		wl_proxy_wrapper_destroy(t->surface);
++	if (t->queue)
++		wl_event_queue_destroy(t->queue);
++	av_packet_free(&t->pkt);
++	av_buffer_unref(&t->hwdev);
++	free(t->bits);
++	if (t->t2d)
++		t2d_close(t->t2d);
++	DeleteCriticalSection(&t->lock);
++	free(t);
++}
++
++BOOL wlf_tegra_gfx_init(wlfContext* wlf, RdpgfxClientContext* gfx)
++{
++	wlfTegra* t = nullptr;
++	struct wl_display* wrapped = nullptr;
++	struct wl_surface* surface = nullptr;
++
++	WINPR_ASSERT(wlf);
++	WINPR_ASSERT(gfx);
++
++	if (!wlf->use_tegra || !wlf->window)
++		return FALSE;
++	t = calloc(1, sizeof(*t));
++	if (!t)
++		return FALSE;
++	InitializeCriticalSection(&t->lock);
++	t->wlf = wlf;
++	for (size_t i = 0; i < NBUF; i++)
++		t->bufs[i].rgb.fd = -1;
++
++	t->t2d = t2d_open(nullptr);
++	if (!t->t2d)
++	{
++		WLog_ERR(TAG, "no Tegra DRM render node with GR2D: %s", strerror(errno));
++		goto fail;
++	}
++	if (av_hwdevice_ctx_create(&t->hwdev, AV_HWDEVICE_TYPE_V4L2REQUEST, nullptr, nullptr, 0) <
++	    0)
++	{
++		WLog_ERR(TAG, "no V4L2 request decoder");
++		goto fail;
++	}
++	t->pkt = av_packet_alloc();
++	if (!t->pkt)
++		goto fail;
++
++	t->display = UwacDisplayGetWaylandDisplay(wlf->display);
++	surface = UwacWindowGetWaylandSurface(wlf->window);
++	if (!t->display || !surface)
++		goto fail;
++	t->queue = wl_display_create_queue(t->display);
++	if (!t->queue)
++		goto fail;
++	wrapped = wl_proxy_create_wrapper(t->display);
++	if (!wrapped)
++		goto fail;
++	wl_proxy_set_queue((struct wl_proxy*)wrapped, t->queue);
++	t->registry = wl_display_get_registry(wrapped);
++	wl_proxy_wrapper_destroy(wrapped);
++	wl_registry_add_listener(t->registry, &registry_listener, t);
++	if (wl_display_roundtrip_queue(t->display, t->queue) < 0)
++		goto fail;
++	if (!t->dmabuf)
++	{
++		WLog_ERR(TAG, "the compositor has no linux-dmabuf v3");
++		goto fail;
++	}
++	t->surface = wl_proxy_create_wrapper(surface);
++	if (!t->surface)
++		goto fail;
++	wl_proxy_set_queue((struct wl_proxy*)t->surface, t->queue);
++
++	t->gfx = gfx;
++	gfx->custom = t;
++	gfx->ResetGraphics = tegra_ResetGraphics;
++	gfx->StartFrame = tegra_StartFrame;
++	gfx->EndFrame = tegra_EndFrame;
++	gfx->SurfaceCommand = tegra_SurfaceCommand;
++	gfx->DeleteEncodingContext = tegra_DeleteEncodingContext;
++	gfx->CreateSurface = tegra_CreateSurface;
++	gfx->DeleteSurface = tegra_DeleteSurface;
++	gfx->SolidFill = tegra_SolidFill;
++	gfx->SurfaceToSurface = tegra_SurfaceToSurface;
++	gfx->SurfaceToCache = tegra_SurfaceToCache;
++	gfx->CacheToSurface = tegra_CacheToSurface;
++	gfx->CacheImportReply = tegra_CacheImportReply;
++	gfx->EvictCacheEntry = tegra_EvictCacheEntry;
++	gfx->MapSurfaceToOutput = tegra_MapSurfaceToOutput;
++	gfx->MapSurfaceToScaledOutput = tegra_MapSurfaceToScaledOutput;
++	gfx->MapSurfaceToWindow = nullptr;
++	gfx->MapSurfaceToScaledWindow = nullptr;
++	gfx->UpdateSurfaces = nullptr;
++	gfx->UpdateSurfaceArea = nullptr;
++
++	EnterCriticalSection(&wlf->critical);
++	wlf->tegra = t;
++	LeaveCriticalSection(&wlf->critical);
++	WLog_INFO(TAG, "RDPGFX AVC420 through tegra-vde and GR2D, no CPU copies");
++	return TRUE;
++
++fail:
++	tegra_free(t);
++	return FALSE;
++}
++
++void wlf_tegra_gfx_uninit(wlfContext* wlf, RdpgfxClientContext* gfx)
++{
++	wlfTegra* t = wlf->tegra;
++	UINT16* ids = nullptr;
++	UINT16 count = 0;
++
++	if (!t || gfx->custom != t)
++		return;
++	if (gfx->GetSurfaceIds && gfx->GetSurfaceIds(gfx, &ids, &count) == CHANNEL_RC_OK)
++	{
++		for (UINT16 i = 0; i < count; i++)
++		{
++			surface_free(t, surface_get(gfx, ids[i]));
++			(void)gfx->SetSurfaceData(gfx, ids[i], nullptr);
++		}
++		free(ids);
++	}
++	gfx->custom = nullptr;
++
++	EnterCriticalSection(&wlf->critical);
++	wlf->tegra = nullptr;
++	LeaveCriticalSection(&wlf->critical);
++	/* the compositor may show our last buffer: take it away first */
++	if (wlf->window)
++	{
++		wl_surface_attach(t->surface, nullptr, 0, 0);
++		wl_surface_commit(t->surface);
++	}
++	tegra_free(t);
++}
++
++BOOL wlf_tegra_refresh(wlfContext* wlf)
++{
++	wlfTegra* t = wlf->tegra;
++
++	/* called with wlf->critical held */
++	if (!t)
++		return FALSE;
++	EnterCriticalSection(&t->lock);
++	if (t->front)
++	{
++		wl_surface_damage(t->surface, 0, 0, INT32_MAX, INT32_MAX); /* uwac binds v3 */
++		wl_surface_commit(t->surface);
++		wl_display_flush(t->display);
++	}
++	LeaveCriticalSection(&t->lock);
++	return TRUE;
++}
+diff --git a/client/Wayland/wlf_tegra.h b/client/Wayland/wlf_tegra.h
+new file mode 100644
+index 0000000..6c32c6c
+--- /dev/null
++++ b/client/Wayland/wlf_tegra.h
+@@ -0,0 +1,35 @@
++/**
++ * FreeRDP: A Remote Desktop Protocol Implementation
++ * Wayland Client: RDPGFX AVC420 through tegra-vde and GR2D
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#ifndef FREERDP_CLIENT_WAYLAND_TEGRA_H
++#define FREERDP_CLIENT_WAYLAND_TEGRA_H
++
++#include <freerdp/client/rdpgfx.h>
++
++#include "wlfreerdp.h"
++
++/* TRUE if GR2D is there and WLF_TEGRA isn't 0 */
++BOOL wlf_tegra_wanted(void);
++
++/* Takes the RDPGFX channel over; FALSE leaves it to the gdi */
++BOOL wlf_tegra_gfx_init(wlfContext* wlf, RdpgfxClientContext* gfx);
++void wlf_tegra_gfx_uninit(wlfContext* wlf, RdpgfxClientContext* gfx);
++
++/* Shows the last frame again; called with wlf->critical held */
++BOOL wlf_tegra_refresh(wlfContext* wlf);
++
++#endif /* FREERDP_CLIENT_WAYLAND_TEGRA_H */
+diff --git a/client/Wayland/wlfreerdp.c b/client/Wayland/wlfreerdp.c
+index ef5a93a..069e258 100644
+--- a/client/Wayland/wlfreerdp.c
++++ b/client/Wayland/wlfreerdp.c
+@@ -46,6 +46,9 @@
+ #include "wlf_disp.h"
+ #include "wlf_channels.h"
+ #include "wlf_pointer.h"
++#if defined(WITH_WAYLAND_TEGRA)
++#include "wlf_tegra.h"
++#endif
+ 
+ #define TAG CLIENT_TAG("wayland")
+ 
+@@ -66,6 +69,14 @@ static BOOL wl_update_buffer(wlfContext* context_w, INT32 ix, INT32 iy, INT32 iw
+ 		return FALSE;
+ 
+ 	EnterCriticalSection(&context_w->critical);
++#if defined(WITH_WAYLAND_TEGRA)
++	/* the window shows dma-bufs, not the gdi buffer */
++	if (context_w->tegra)
++	{
++		res = wlf_tegra_refresh(context_w);
++		goto fail;
++	}
++#endif
+ 	UINT32 x = WINPR_ASSERTING_INT_CAST(UINT16, ix);
+ 	UINT32 y = WINPR_ASSERTING_INT_CAST(UINT16, iy);
+ 	UINT32 w = WINPR_ASSERTING_INT_CAST(UINT16, iw);
+@@ -205,6 +216,21 @@ static BOOL wl_pre_connect(freerdp* instance)
+ 	                                        wlf_OnChannelDisconnectedEventHandler) < 0)
+ 		return FALSE;
+ 
++#if defined(WITH_WAYLAND_TEGRA)
++	/* AVC420 only: it is all GR2D can show */
++	context->use_tegra = wlf_tegra_wanted();
++	if (context->use_tegra)
++	{
++		if (!freerdp_settings_set_bool(settings, FreeRDP_SupportGraphicsPipeline, TRUE) ||
++		    !freerdp_settings_set_bool(settings, FreeRDP_GfxH264, TRUE) ||
++		    !freerdp_settings_set_bool(settings, FreeRDP_GfxAVC444, FALSE) ||
++		    !freerdp_settings_set_bool(settings, FreeRDP_GfxAVC444v2, FALSE) ||
++		    !freerdp_settings_set_bool(settings, FreeRDP_GfxProgressive, FALSE) ||
++		    !freerdp_settings_set_bool(settings, FreeRDP_GfxProgressiveV2, FALSE))
++			return FALSE;
++	}
++#endif
++
+ 	if (freerdp_settings_get_bool(settings, FreeRDP_Fullscreen))
+ 	{
+ 		// Use the resolution of the first display output
+@@ -353,6 +379,13 @@ static BOOL handle_uwac_events(freerdp* instance, UwacDisplay* display)
+ 			case UWAC_EVENT_FRAME_DONE:
+ 			{
+ 				EnterCriticalSection(&context->critical);
++#if defined(WITH_WAYLAND_TEGRA)
++				if (context->tegra)
++				{
++					LeaveCriticalSection(&context->critical);
++					break;
++				}
++#endif
+ 				UwacReturnCode r = UwacWindowSubmitBuffer(context->window, false);
+ 				LeaveCriticalSection(&context->critical);
+ 				if (r != UWAC_SUCCESS)
+diff --git a/client/Wayland/wlfreerdp.h b/client/Wayland/wlfreerdp.h
+index b472434..219bfd6 100644
+--- a/client/Wayland/wlfreerdp.h
++++ b/client/Wayland/wlfreerdp.h
+@@ -30,6 +30,7 @@
+ 
+ typedef struct wlf_clipboard wfClipboard;
+ typedef struct s_wlfDispContext wlfDispContext;
++typedef struct wlf_tegra wlfTegra;
+ 
+ typedef struct
+ {
+@@ -51,6 +52,10 @@ typedef struct
+ 	CRITICAL_SECTION critical;
+ 	wArrayList* events;
+ 	FREERDP_REMAP_TABLE* remap_table;
++
++	/* RDPGFX straight to the window, see wlf_tegra.c */
++	BOOL use_tegra;
++	wlfTegra* tegra;
+ } wlfContext;
+ 
+ BOOL wlf_scale_coordinates(rdpContext* context, UINT32* px, UINT32* py, BOOL fromLocalToRDP);
+diff --git a/uwac/include/uwac/uwac.h b/uwac/include/uwac/uwac.h
+index 00281b5..0053885 100644
+--- a/uwac/include/uwac/uwac.h
++++ b/uwac/include/uwac/uwac.h
+@@ -374,6 +374,22 @@ extern "C"
+ 	 */
+ 	UWAC_API int UwacDisplayGetFd(UwacDisplay* display);
+ 
++	/**
++	 *	The display's Wayland connection, for clients that bind more globals
++	 *
++	 * @param display an opened UwacDisplay
++	 * @return the wl_display
++	 */
++	UWAC_API struct wl_display* UwacDisplayGetWaylandDisplay(UwacDisplay* display);
++
++	/**
++	 *	The window's Wayland surface, for clients that attach their own buffers
++	 *
++	 * @param window the UwacWindow
++	 * @return the wl_surface
++	 */
++	UWAC_API struct wl_surface* UwacWindowGetWaylandSurface(UwacWindow* window);
++
+ 	/**
+ 	 *	Returns a human readable form of a Uwac error code
+ 	 *
+diff --git a/uwac/libuwac/uwac-display.c b/uwac/libuwac/uwac-display.c
+index d2cb885..0531ad2 100644
+--- a/uwac/libuwac/uwac-display.c
++++ b/uwac/libuwac/uwac-display.c
+@@ -362,9 +362,25 @@ static void display_dispatch_events(UwacTask* task, uint32_t events)
+ 
+ 	if (events & EPOLLIN)
+ 	{
+-		ret = wl_display_dispatch(display->display);
++		/* Not wl_display_dispatch(): it blocks until the default queue gets an
++		 * event, and what is readable may be for another thread's queue. */
++		while (wl_display_prepare_read(display->display) != 0)
++		{
++			if (wl_display_dispatch_pending(display->display) == -1)
++			{
++				display_exit(display);
++				return;
++			}
++		}
++
++		ret = wl_display_read_events(display->display);
++		if ((ret == -1) && (errno != EAGAIN))
++		{
++			display_exit(display);
++			return;
++		}
+ 
+-		if (ret == -1)
++		if (wl_display_dispatch_pending(display->display) == -1)
+ 		{
+ 			display_exit(display);
+ 			return;
+@@ -613,6 +629,11 @@ int UwacDisplayGetFd(UwacDisplay* display)
+ 	return display->epoll_fd;
+ }
+ 
++struct wl_display* UwacDisplayGetWaylandDisplay(UwacDisplay* display)
++{
++	return display ? display->display : nullptr;
++}
++
+ static const char* errorStrings[] = {
+ 	"success",
+ 	"out of memory error",
+diff --git a/uwac/libuwac/uwac-window.c b/uwac/libuwac/uwac-window.c
+index fd16d8b..969a0ec 100644
+--- a/uwac/libuwac/uwac-window.c
++++ b/uwac/libuwac/uwac-window.c
+@@ -906,6 +906,11 @@ UwacReturnCode UwacWindowSetFullscreenState(UwacWindow* window, UwacOutput* outp
+ 	return UWAC_SUCCESS;
+ }
+ 
++struct wl_surface* UwacWindowGetWaylandSurface(UwacWindow* window)
++{
++	return window ? window->surface : nullptr;
++}
++
+ void UwacWindowSetTitle(UwacWindow* window, const char* name)
+ {
+ 	if (window->xdg_toplevel)
+-- 
+2.56.1
+
