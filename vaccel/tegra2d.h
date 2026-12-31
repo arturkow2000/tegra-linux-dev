@@ -71,6 +71,11 @@ int t2d_yuv420_to_rgb(struct t2d *t, const struct t2d_yuv *src,
 int t2d_rgb_copy(struct t2d *t, const struct t2d_rgb *src,
 		 const struct t2d_rgb *dst, uint32_t *fence);
 
+/* Queues a copy of a w x h rectangle, any position, no alignment needed. */
+int t2d_rgb_blit(struct t2d *t, const struct t2d_rgb *src, uint32_t sx,
+		 uint32_t sy, const struct t2d_rgb *dst, uint32_t dx, uint32_t dy,
+		 uint32_t w, uint32_t h, uint32_t *fence);
+
 /* Waits for a fence; 0, -ETIMEDOUT or another negative errno. */
 int t2d_wait(struct t2d *t, uint32_t fence, int timeout_ms);
 

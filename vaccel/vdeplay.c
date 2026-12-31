@@ -293,6 +293,39 @@ static void check(struct t2d *t, AVFrame *hw, const struct t2d_rgb *rgb)
 		}
 		t2d_rgb_destroy(t, &cp);
 	}
+
+	/* and a rectangle at odd places */
+	{
+		const uint32_t sx = 101, sy = 37, dx = 333, dy = 211, w = 257, h = 99;
+		struct t2d_rgb cp;
+		const uint8_t *q;
+		uint32_t fence;
+
+		if (t2d_rgb_create(t, rgb->width, rgb->height, &cp) ||
+		    t2d_rgb_blit(t, rgb, sx, sy, &cp, dx, dy, w, h, &fence) ||
+		    t2d_wait(t, fence, 1000)) {
+			fprintf(stderr, "blit failed\n");
+		} else {
+			q = mmap(NULL, cp.bo.size, PROT_READ, MAP_SHARED, cp.fd, 0);
+			if (q != MAP_FAILED) {
+				long in = 0, out = 0;
+
+				for (uint32_t yy = 0; yy < cp.height; yy++)
+					for (uint32_t xx = 0; xx < cp.width; xx++) {
+						uint32_t v = ((const uint32_t *)(q + yy * cp.pitch))[xx];
+						int inside = xx >= dx && xx < dx + w && yy >= dy && yy < dy + h;
+
+						if (inside)
+							in += v != ((const uint32_t *)(px + (yy - dy + sy) * rgb->pitch))[xx - dx + sx];
+						else
+							out += v != 0;
+					}
+				printf("blit: %ld wrong inside, %ld touched outside\n", in, out);
+				munmap((void *)q, cp.bo.size);
+			}
+		}
+		t2d_rgb_destroy(t, &cp);
+	}
 	munmap((void *)px, rgb->bo.size);
 out:
 	av_frame_free(&sw);

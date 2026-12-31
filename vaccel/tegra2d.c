@@ -483,6 +483,47 @@ int t2d_rgb_copy(struct t2d *t, const struct t2d_rgb *src,
 	return submit(t, &j, fence);
 }
 
+int t2d_rgb_blit(struct t2d *t, const struct t2d_rgb *src, uint32_t sx,
+		 uint32_t sy, const struct t2d_rgb *dst, uint32_t dx, uint32_t dy,
+		 uint32_t w, uint32_t h, uint32_t *fence)
+{
+	struct job j = { .nw = 0 };
+
+	if (!w || !h || sx + w > src->width || sy + h > src->height ||
+	    dx + w > dst->width || dy + h > dst->height)
+		return -EINVAL;
+
+	/*
+	 * The plain BitBLT, as libvdpau-tegra's host1x_gr2d_blit(): unlike the
+	 * stretch blit it takes start points, so rectangles need no alignment.
+	 */
+	push(&j, OP_SETCL(0, HOST1X_CLASS_GR2D, 0));
+	push(&j, OP_MASK(0x009, 0x9));
+	push(&j, 0x3a);		/* start on the write to DSTPS */
+	push(&j, 0);		/* CMDSEL: 2D */
+	/* CONTROLSECOND, CONTROLMAIN (same depth source, 32 bpp), ROPFADE */
+	push(&j, OP_MASK(0x01e, 0x7));
+	push(&j, 0);
+	push(&j, 1u << 20 | 2u << 16);
+	push(&j, 0xcc);		/* SRCCOPY */
+	push(&j, OP_NONINCR(0x046, 1));
+	push(&j, 0);		/* TILEMODE: linear */
+	/* DSTBA, DSTST, SRCBA, SRCST, SRCSIZE, DSTSIZE, SRCPS, DSTPS */
+	push(&j, OP_MASK(0x02b, 0xf149));
+	push_reloc(&j, &dst->bo, 0, 0);
+	push(&j, dst->pitch);
+	push_reloc(&j, &src->bo, 0, 1);
+	push(&j, src->pitch);
+	push(&j, h << 16 | w);
+	push(&j, h << 16 | w);
+	push(&j, sy << 16 | sx);
+	push(&j, dy << 16 | dx);
+	push(&j, OP_NONINCR(0x000, 1));
+	push(&j, SYNC_COND_OP_DONE << 8 | t->syncpt);
+
+	return submit(t, &j, fence);
+}
+
 int t2d_wait(struct t2d *t, uint32_t fence, int timeout_ms)
 {
 	struct drm_tegra_syncpoint_wait w = { .id = t->syncpt, .threshold = fence };

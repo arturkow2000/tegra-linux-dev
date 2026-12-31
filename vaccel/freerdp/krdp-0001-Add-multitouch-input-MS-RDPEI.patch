@@ -1,0 +1,615 @@
+From 1e9ae2713beeec0e14dcb3f3a42a615a3df9c6d7 Mon Sep 17 00:00:00 2001
+From: kernel-agent <noreply@example.invalid>
+Date: Thu, 31 Dec 2026 21:12:43 +0000
+Subject: [PATCH] Add multitouch input (MS-RDPEI)
+
+KWin's EIS already offers KRdp a touchscreen (connectToEIS asks for
+Keyboard | Pointer | TouchScreen), but nothing bound it and the RDP input
+channel was never opened, so clients fell back to emulating a mouse:
+no touch scrolling, no gestures.
+
+Open the RDPEI channel once drdynvc is ready and poll it from the session
+loop. Each touch frame becomes a TouchEvent through the input handler, and
+EiConnection plays it back on a libei touch device, mapped to the streamed
+output like the absolute pointer. Contacts still down when the channel
+closes are cancelled.
+---
+ src/CMakeLists.txt    |   2 +
+ src/EiConnection.cpp  | 100 +++++++++++++++++++++++
+ src/EiConnection.h    |   8 ++
+ src/MultiTouch.cpp    | 184 ++++++++++++++++++++++++++++++++++++++++++
+ src/MultiTouch.h      |  91 +++++++++++++++++++++
+ src/RdpConnection.cpp |  16 +++-
+ src/RdpConnection.h   |   1 +
+ 7 files changed, 400 insertions(+), 2 deletions(-)
+ create mode 100644 src/MultiTouch.cpp
+ create mode 100644 src/MultiTouch.h
+
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 8f8cf97..2258540 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -19,6 +19,8 @@ target_sources(KRdp PRIVATE
+     Clipboard.h
+     DisplayControl.cpp
+     DisplayControl.h
++    MultiTouch.cpp
++    MultiTouch.h
+     EiConnection.cpp
+     EiConnection.h
+     RdpConnection.cpp
+diff --git a/src/EiConnection.cpp b/src/EiConnection.cpp
+index f5521cd..3fdb5d4 100644
+--- a/src/EiConnection.cpp
++++ b/src/EiConnection.cpp
+@@ -12,6 +12,7 @@
+ #include <libei.h>
+ #include <linux/input.h>
+ 
++#include "MultiTouch.h"
+ #include "krdp_logging.h"
+ 
+ namespace KRdp
+@@ -111,6 +112,10 @@ EiConnection::~EiConnection()
+         return;
+     }
+ 
++    for (auto touch : std::as_const(m_touches)) {
++        ei_touch_unref(touch);
++    }
++    m_touches.clear();
+     ei_disconnect(m_ei);
+     while (auto event = ei_get_event(m_ei)) {
+         ei_event_unref(event);
+@@ -252,10 +257,96 @@ void EiConnection::sendEvent(const std::shared_ptr<QEvent> &event, const QSize &
+         break;
+     }
+     default:
++        if (event->type() == TouchEvent::eventType()) {
++            sendTouchEvent(*std::static_pointer_cast<TouchEvent>(event), streamSize, mappingId);
++        }
+         break;
+     }
+ }
+ 
++void EiConnection::sendTouchEvent(const TouchEvent &event, const QSize &streamSize, const QString &mappingId)
++{
++    if (!m_ei || m_touchDevices.empty() || streamSize.isEmpty()) {
++        qCWarning(KRDP) << "Touch event received but no touch device is available.";
++        return;
++    }
++
++    // The same mapping as the absolute pointer: stream coordinates to the
++    // region of the streamed output.
++    EisPointerDevice *device = nullptr;
++    std::optional<EisPointerDevice::Region> region;
++    if (!mappingId.isEmpty()) {
++        for (const auto &touchDevice : m_touchDevices) {
++            region = touchDevice->regionForMapping(mappingId);
++            if (region) {
++                device = touchDevice.get();
++                break;
++            }
++        }
++        if (!device) {
++            qCWarning(KRDP) << "Touch event whilst screen has explicit mapping, but no associated device found.";
++            return;
++        }
++    } else {
++        device = m_touchDevices.front().get();
++    }
++
++    const auto map = [&](const QPointF &position) {
++        if (!region) {
++            return position;
++        }
++        return QPointF{region->rect.x() + position.x() / streamSize.width() * region->rect.width(),
++                       region->rect.y() + position.y() / streamSize.height() * region->rect.height()};
++    };
++
++    for (const auto &contact : event.contacts) {
++        const auto it = m_touches.find(contact.id);
++        switch (contact.state) {
++        case TouchEvent::State::Down: {
++            if (it != m_touches.end()) {
++                break;
++            }
++            auto touch = ei_device_touch_new(device->device());
++            if (!touch) {
++                break;
++            }
++            const auto position = map(contact.position);
++            ei_touch_down(touch, position.x(), position.y());
++            m_touches.insert(contact.id, touch);
++            break;
++        }
++        case TouchEvent::State::Motion:
++            if (it != m_touches.end()) {
++                const auto position = map(contact.position);
++                ei_touch_motion(*it, position.x(), position.y());
++            }
++            break;
++        case TouchEvent::State::Up:
++        case TouchEvent::State::Cancel:
++            if (it != m_touches.end()) {
++                ei_touch_up(*it);
++                ei_touch_unref(*it);
++                m_touches.erase(it);
++            }
++            break;
++        }
++    }
++    ei_device_frame(device->device(), ei_now(m_ei));
++}
++
++void EiConnection::dropTouches(struct ei_device *device)
++{
++    // touches die with their device
++    for (auto it = m_touches.begin(); it != m_touches.end();) {
++        if (ei_touch_get_device(*it) == device) {
++            ei_touch_unref(*it);
++            it = m_touches.erase(it);
++        } else {
++            ++it;
++        }
++    }
++}
++
+ void EiConnection::processEisEvents()
+ {
+     while (auto event = ei_get_event(m_ei)) {
+@@ -281,6 +372,7 @@ void EiConnection::processEisEvents()
+                                       EI_DEVICE_CAP_SCROLL,
+                                       EI_DEVICE_CAP_KEYBOARD,
+                                       EI_DEVICE_CAP_TEXT,
++                                      EI_DEVICE_CAP_TOUCH,
+                                       nullptr);
+             ei_seat_request_device_with_capabilities(seat,
+                                                      EI_DEVICE_CAP_POINTER_ABSOLUTE,
+@@ -288,6 +380,7 @@ void EiConnection::processEisEvents()
+                                                      EI_DEVICE_CAP_SCROLL,
+                                                      EI_DEVICE_CAP_KEYBOARD,
+                                                      EI_DEVICE_CAP_TEXT,
++                                                     EI_DEVICE_CAP_TOUCH,
+                                                      nullptr);
+             break;
+         }
+@@ -301,9 +394,16 @@ void EiConnection::processEisEvents()
+             if (!m_textDevice && ei_device_has_capability(device, EI_DEVICE_CAP_TEXT)) {
+                 m_textDevice.reset(new EiDevice(device));
+             }
++            if (ei_device_has_capability(device, EI_DEVICE_CAP_TOUCH)) {
++                m_touchDevices.push_back(std::make_unique<EisPointerDevice>(device));
++            }
+             ei_device_start_emulating(device, ei_now(m_ei));
+             break;
+         case EI_EVENT_DEVICE_REMOVED:
++            dropTouches(device);
++            std::erase_if(m_touchDevices, [device](const auto &touchDevice) {
++                return touchDevice->device() == device;
++            });
+             std::erase_if(m_pointerDevices, [device](const auto &pointerDevice) {
+                 return pointerDevice->device() == device;
+             });
+diff --git a/src/EiConnection.h b/src/EiConnection.h
+index 8b1753a..c779422 100644
+--- a/src/EiConnection.h
++++ b/src/EiConnection.h
+@@ -7,6 +7,7 @@
+ #include <memory>
+ #include <vector>
+ 
++#include <QHash>
+ #include <QObject>
+ 
+ #include "krdp_export.h"
+@@ -16,12 +17,15 @@ class QSize;
+ class QString;
+ class QSocketNotifier;
+ struct ei;
++struct ei_device;
++struct ei_touch;
+ 
+ namespace KRdp
+ {
+ 
+ class EiDevice;
+ class EisPointerDevice;
++class TouchEvent;
+ 
+ class KRDP_EXPORT EiConnection : public QObject
+ {
+@@ -39,6 +43,8 @@ Q_SIGNALS:
+ 
+ private:
+     void processEisEvents();
++    void sendTouchEvent(const TouchEvent &event, const QSize &streamSize, const QString &mappingId);
++    void dropTouches(struct ei_device *device);
+     Q_SLOT void onEisReadyRead();
+ 
+     std::unique_ptr<QSocketNotifier> m_eisNotifier;
+@@ -46,6 +52,8 @@ private:
+     std::vector<std::unique_ptr<EisPointerDevice>> m_pointerDevices;
+     std::unique_ptr<EiDevice> m_keyboardDevice;
+     std::unique_ptr<EiDevice> m_textDevice;
++    std::vector<std::unique_ptr<EisPointerDevice>> m_touchDevices;
++    QHash<uint32_t, struct ei_touch *> m_touches; // RDP contact id -> libei touch
+ };
+ 
+ }
+diff --git a/src/MultiTouch.cpp b/src/MultiTouch.cpp
+new file mode 100644
+index 0000000..1a7b87c
+--- /dev/null
++++ b/src/MultiTouch.cpp
+@@ -0,0 +1,184 @@
++// SPDX-FileCopyrightText: 2026 KRdp contributors
++//
++// SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
++
++#include "MultiTouch.h"
++#include "InputHandler.h"
++#include "PeerContext_p.h"
++#include "RdpConnection.h"
++
++#include <freerdp/peer.h>
++
++#include "krdp_logging.h"
++
++using namespace KRdp;
++
++TouchEvent::TouchEvent(QList<Contact> contacts)
++    : QInputEvent(eventType(), nullptr)
++    , contacts(std::move(contacts))
++{
++}
++
++QEvent::Type TouchEvent::eventType()
++{
++    static const auto type = static_cast<QEvent::Type>(QEvent::registerEventType());
++    return type;
++}
++
++MultiTouch::MultiTouch(RdpConnection *session)
++    : m_session(session)
++{
++}
++
++MultiTouch::~MultiTouch()
++{
++    close();
++}
++
++bool MultiTouch::initialize()
++{
++    if (m_context) {
++        return true;
++    }
++    if (m_tried) {
++        return false;
++    }
++    m_tried = true;
++
++    auto peerContext = reinterpret_cast<PeerContext *>(m_session->rdpPeer()->context);
++    m_context = rdpei_server_context_new(peerContext->virtualChannelManager);
++    if (!m_context) {
++        qCWarning(KRDP) << "Failed creating multitouch context";
++        return false;
++    }
++    m_context->user_data = this;
++    m_context->onClientReady = onClientReady;
++    m_context->onTouchEvent = onTouchEvent;
++    m_context->onTouchReleased = onTouchReleased;
++
++    if (rdpei_server_init(m_context) != CHANNEL_RC_OK) {
++        qCWarning(KRDP) << "Could not open the multitouch channel";
++        close();
++        return false;
++    }
++    m_eventHandle = rdpei_server_get_event_handle(m_context);
++    // Touch only: no pen injection.
++    if (rdpei_server_send_sc_ready(m_context, RDPINPUT_PROTOCOL_V200, 0) != CHANNEL_RC_OK) {
++        qCWarning(KRDP) << "Could not send the multitouch ready message";
++        close();
++        return false;
++    }
++    return true;
++}
++
++void MultiTouch::close()
++{
++    if (!m_context) {
++        return;
++    }
++    if (!m_down.isEmpty()) {
++        QList<TouchEvent::Contact> contacts;
++        for (auto it = m_down.cbegin(); it != m_down.cend(); ++it) {
++            contacts.append({it.key(), TouchEvent::State::Cancel, it.value()});
++        }
++        m_down.clear();
++        send(contacts);
++    }
++    rdpei_server_context_free(m_context);
++    m_context = nullptr;
++    m_eventHandle = nullptr;
++}
++
++void *MultiTouch::eventHandle() const
++{
++    return m_eventHandle;
++}
++
++bool MultiTouch::poll()
++{
++    if (!m_context || !m_eventHandle) {
++        return true;
++    }
++    // Bounded: a broken channel must not keep the session thread here.
++    for (int i = 0; i < 64 && WaitForSingleObject(m_eventHandle, 0) == WAIT_OBJECT_0; i++) {
++        const auto rc = rdpei_server_handle_messages(m_context);
++        if (rc == ERROR_READ_FAULT) {
++            break; // nothing more to read
++        }
++        if (rc != CHANNEL_RC_OK) {
++            qCWarning(KRDP) << "Multitouch channel failed:" << rc << ", closing it";
++            close();
++            return false;
++        }
++    }
++    return true;
++}
++
++UINT MultiTouch::onClientReady(RdpeiServerContext *context)
++{
++    qCDebug(KRDP) << "Multitouch client ready, version" << Qt::hex << context->clientVersion << Qt::dec << "max touch points" << context->maxTouchPoints;
++    return CHANNEL_RC_OK;
++}
++
++UINT MultiTouch::onTouchEvent(RdpeiServerContext *context, const RDPINPUT_TOUCH_EVENT *touchEvent)
++{
++    auto self = static_cast<MultiTouch *>(context->user_data);
++
++    for (UINT16 f = 0; f < touchEvent->frameCount; f++) {
++        const auto &frame = touchEvent->frames[f];
++        QList<TouchEvent::Contact> contacts;
++
++        for (UINT16 c = 0; c < frame.contactCount; c++) {
++            const auto &contact = frame.contacts[c];
++            const QPointF position(contact.x, contact.y);
++            const auto flags = contact.contactFlags;
++            const bool down = self->m_down.contains(contact.contactId);
++
++            if (flags & RDPINPUT_CONTACT_FLAG_CANCELED) {
++                if (down) {
++                    contacts.append({contact.contactId, TouchEvent::State::Cancel, position});
++                    self->m_down.remove(contact.contactId);
++                }
++            } else if (flags & RDPINPUT_CONTACT_FLAG_UP) {
++                if (down) {
++                    contacts.append({contact.contactId, TouchEvent::State::Up, self->m_down.value(contact.contactId)});
++                    self->m_down.remove(contact.contactId);
++                }
++            } else if (flags & RDPINPUT_CONTACT_FLAG_DOWN) {
++                if (!down) {
++                    contacts.append({contact.contactId, TouchEvent::State::Down, position});
++                    self->m_down.insert(contact.contactId, position);
++                }
++            } else if ((flags & RDPINPUT_CONTACT_FLAG_UPDATE) && (flags & RDPINPUT_CONTACT_FLAG_INCONTACT)) {
++                // updates without contact are hovering, which a touchscreen can't show
++                if (down) {
++                    contacts.append({contact.contactId, TouchEvent::State::Motion, position});
++                    self->m_down.insert(contact.contactId, position);
++                }
++            }
++        }
++
++        if (!contacts.isEmpty()) {
++            self->send(contacts);
++        }
++    }
++    return CHANNEL_RC_OK;
++}
++
++UINT MultiTouch::onTouchReleased(RdpeiServerContext *context, BYTE contactId)
++{
++    auto self = static_cast<MultiTouch *>(context->user_data);
++
++    if (self->m_down.contains(contactId)) {
++        self->send({{contactId, TouchEvent::State::Up, self->m_down.value(contactId)}});
++        self->m_down.remove(contactId);
++    }
++    return CHANNEL_RC_OK;
++}
++
++void MultiTouch::send(QList<TouchEvent::Contact> contacts)
++{
++    Q_EMIT m_session->inputHandler()->inputEvent(std::make_shared<TouchEvent>(std::move(contacts)));
++}
++
++#include "moc_MultiTouch.cpp"
+diff --git a/src/MultiTouch.h b/src/MultiTouch.h
+new file mode 100644
+index 0000000..cc81737
+--- /dev/null
++++ b/src/MultiTouch.h
+@@ -0,0 +1,91 @@
++// SPDX-FileCopyrightText: 2026 KRdp contributors
++//
++// SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
++
++#pragma once
++
++#include <QEvent>
++#include <QInputEvent>
++#include <QHash>
++#include <QList>
++#include <QObject>
++#include <QPointF>
++
++#include <freerdp/server/rdpei.h>
++
++#include "krdp_export.h"
++
++namespace KRdp
++{
++
++class RdpConnection;
++
++/**
++ * One frame of touch contacts from the client, in stream coordinates.
++ */
++class KRDP_EXPORT TouchEvent : public QInputEvent
++{
++public:
++    enum class State {
++        Down,
++        Motion,
++        Up,
++        Cancel,
++    };
++
++    struct Contact {
++        uint32_t id = 0;
++        State state = State::Motion;
++        QPointF position;
++    };
++
++    explicit TouchEvent(QList<Contact> contacts);
++
++    static QEvent::Type eventType();
++
++    QList<Contact> contacts;
++};
++
++/**
++ * The RDP input channel (MS-RDPEI): touch contacts from the client.
++ */
++class KRDP_EXPORT MultiTouch : public QObject
++{
++    Q_OBJECT
++public:
++    explicit MultiTouch(RdpConnection *session);
++    ~MultiTouch() override;
++
++    /**
++     * Opens the channel. Called once drdynvc is ready; a client that doesn't
++     * support it simply never answers.
++     */
++    bool initialize();
++    void close();
++
++    /**
++     * Handle to wait on for client messages, or nullptr.
++     */
++    void *eventHandle() const;
++
++    /**
++     * Processes pending client messages; false if the channel broke.
++     */
++    bool poll();
++
++private:
++    static UINT onClientReady(RdpeiServerContext *context);
++    static UINT onTouchEvent(RdpeiServerContext *context, const RDPINPUT_TOUCH_EVENT *touchEvent);
++    static UINT onTouchReleased(RdpeiServerContext *context, BYTE contactId);
++
++    void send(QList<TouchEvent::Contact> contacts);
++
++    RdpConnection *m_session = nullptr;
++    RdpeiServerContext *m_context = nullptr;
++    void *m_eventHandle = nullptr;
++    bool m_tried = false; // one attempt per connection
++    // contacts currently down, and where
++    QHash<uint32_t, QPointF> m_down;
++};
++
++}
+diff --git a/src/RdpConnection.cpp b/src/RdpConnection.cpp
+index 043717f..3a2bbe2 100644
+--- a/src/RdpConnection.cpp
++++ b/src/RdpConnection.cpp
+@@ -30,6 +30,7 @@
+ #include "Clipboard.h"
+ #include "Cursor.h"
+ #include "DisplayControl.h"
++#include "MultiTouch.h"
+ #include "InputHandler.h"
+ #include "NetworkDetection.h"
+ #include "PeerContext_p.h"
+@@ -252,6 +253,7 @@ public:
+ 
+     std::unique_ptr<InputHandler> inputHandler;
+     std::unique_ptr<DisplayControl> displayControl;
++    std::unique_ptr<MultiTouch> multiTouch;
+     std::unique_ptr<VideoStream> videoStream;
+     std::unique_ptr<Cursor> cursor;
+     std::unique_ptr<NetworkDetection> networkDetection;
+@@ -288,6 +290,7 @@ RdpConnection::RdpConnection(Server *server, qintptr socketHandle)
+ 
+     d->inputHandler = std::make_unique<InputHandler>(this);
+     d->displayControl = std::make_unique<DisplayControl>(this);
++    d->multiTouch = std::make_unique<MultiTouch>(this);
+     d->videoStream = std::make_unique<VideoStream>(this, d->displayControl.get());
+     connect(d->videoStream.get(), &VideoStream::closed, this, [this]() {
+         if (d->state == State::Running || d->state == State::Streaming) {
+@@ -550,13 +553,17 @@ void RdpConnection::run(std::stop_token stopToken)
+ 
+     while (!stopToken.stop_requested()) {
+         // events[0] = virtual channel manager, events[1] = stopEvent (signalled
+-        // for teardown), the rest = peer transport handles.
++        // for teardown), then the peer transport handles and the multitouch
++        // channel's.
+         std::array<HANDLE, 33> events{channelEvent, d->stopEvent};
+-        auto handleCount = d->peer->GetEventHandles(d->peer, events.data() + 2, 31);
++        auto handleCount = d->peer->GetEventHandles(d->peer, events.data() + 2, 30);
+         if (handleCount <= 0) {
+             qCDebug(KRDP) << "Unable to get transport event handles";
+             break;
+         }
++        if (auto touchEvent = d->multiTouch->eventHandle()) {
++            events[2 + handleCount++] = touchEvent;
++        }
+         // Wait for something to happen on the connection.
+         WaitForMultipleObjects(2 + handleCount, events.data(), FALSE, INFINITE);
+ 
+@@ -598,6 +605,8 @@ void RdpConnection::run(std::stop_token stopToken)
+             if (!d->displayControl->initialize()) {
+                 break;
+             }
++            // Optional: clients without touch never answer.
++            d->multiTouch->initialize();
+             if (!d->videoStream->initialize()) {
+                 break;
+             }
+@@ -619,6 +628,8 @@ void RdpConnection::run(std::stop_token stopToken)
+             }
+         }
+ 
++        d->multiTouch->poll();
++
+         d->networkDetection->update();
+     }
+ 
+@@ -739,6 +750,7 @@ bool RdpConnection::onPostConnect()
+ bool RdpConnection::onClose()
+ {
+     d->displayControl->close();
++    d->multiTouch->close();
+     d->clipboard->close();
+     d->videoStream->close();
+     setState(State::Closed);
+diff --git a/src/RdpConnection.h b/src/RdpConnection.h
+index 2c1e4d6..2df5fb1 100644
+--- a/src/RdpConnection.h
++++ b/src/RdpConnection.h
+@@ -117,6 +117,7 @@ private:
+     friend class NetworkDetection;
+     friend class Clipboard;
+     friend class DisplayControl;
++    friend class MultiTouch;
+ 
+     void setState(State newState);
+     void initialize();
+-- 
+2.56.1
+

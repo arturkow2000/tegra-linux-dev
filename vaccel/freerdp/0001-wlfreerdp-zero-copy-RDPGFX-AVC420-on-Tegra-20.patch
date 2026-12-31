@@ -1,24 +1,35 @@
-From 64c7ff596399bdd4a0f8b9209451733afb11adbc Mon Sep 17 00:00:00 2001
+From 44490080672bdbad608bc4b26f0dd11f2bc38648 Mon Sep 17 00:00:00 2001
 From: Artur Kowalski <noreply@example.invalid>
 Date: Thu, 31 Dec 2026 20:49:35 +0000
 Subject: [PATCH] wlfreerdp: zero-copy RDPGFX AVC420 on Tegra 20 (tegra-vde +
- GR2D)
+ GR2D), touch fixes
 
+- RDPGFX AVC420 decoded by tegra-vde (FFmpeg v4l2request), converted by
+  GR2D into linux-dmabuf buffers attached to the window; only the region
+  rectangles of each picture are copied (WITH_WAYLAND_TEGRA, WLF_TEGRA=0
+  turns it off, WLF_TEGRA_DUMP=file dumps the H.264).
+- uwac: read Wayland events without blocking on the default queue; add
+  UwacDisplayGetWaylandDisplay() and UwacWindowGetWaylandSurface().
+- touch: uwac's touch up has no position, so taps ended as drags to 0,0;
+  Wayland finger 0 clashed with FreeRDP's free-slot id 0; motion had finger
+  and pressure swapped; without RDPEI, emulate button 1 here because the
+  common code never counts contacts.
 ---
  client/Wayland/CMakeLists.txt                |   23 +
  client/Wayland/protocols/linux-dmabuf-v1.xml |  585 +++++++++
- client/Wayland/tegra/tegra2d.c               |  498 ++++++++
- client/Wayland/tegra/tegra2d.h               |   77 ++
+ client/Wayland/tegra/tegra2d.c               |  539 ++++++++
+ client/Wayland/tegra/tegra2d.h               |   82 ++
  client/Wayland/tegra/tegra_drm.h             | 1182 ++++++++++++++++++
- client/Wayland/wlf_channels.c                |   15 +
- client/Wayland/wlf_tegra.c                   |  834 ++++++++++++
+ client/Wayland/wlf_channels.c                |   16 +
+ client/Wayland/wlf_input.c                   |  127 +-
+ client/Wayland/wlf_tegra.c                   |  929 ++++++++++++++
  client/Wayland/wlf_tegra.h                   |   35 +
  client/Wayland/wlfreerdp.c                   |   33 +
- client/Wayland/wlfreerdp.h                   |    5 +
+ client/Wayland/wlfreerdp.h                   |   20 +
  uwac/include/uwac/uwac.h                     |   16 +
  uwac/libuwac/uwac-display.c                  |   25 +-
  uwac/libuwac/uwac-window.c                   |    5 +
- 13 files changed, 3331 insertions(+), 2 deletions(-)
+ 14 files changed, 3608 insertions(+), 9 deletions(-)
  create mode 100644 client/Wayland/protocols/linux-dmabuf-v1.xml
  create mode 100644 client/Wayland/tegra/tegra2d.c
  create mode 100644 client/Wayland/tegra/tegra2d.h
@@ -653,10 +664,10 @@ index 0000000..12d09fb
 +</protocol>
 diff --git a/client/Wayland/tegra/tegra2d.c b/client/Wayland/tegra/tegra2d.c
 new file mode 100644
-index 0000000..452a383
+index 0000000..f61506f
 --- /dev/null
 +++ b/client/Wayland/tegra/tegra2d.c
-@@ -0,0 +1,498 @@
+@@ -0,0 +1,539 @@
 +// SPDX-License-Identifier: MIT
 +/*
 + * GR2D stretch blit (class 0x52) YUV 4:2:0 -> XRGB8888, after the Tegra 2
@@ -1142,6 +1153,47 @@ index 0000000..452a383
 +	return submit(t, &j, fence);
 +}
 +
++int t2d_rgb_blit(struct t2d *t, const struct t2d_rgb *src, uint32_t sx,
++		 uint32_t sy, const struct t2d_rgb *dst, uint32_t dx, uint32_t dy,
++		 uint32_t w, uint32_t h, uint32_t *fence)
++{
++	struct job j = { .nw = 0 };
++
++	if (!w || !h || sx + w > src->width || sy + h > src->height ||
++	    dx + w > dst->width || dy + h > dst->height)
++		return -EINVAL;
++
++	/*
++	 * The plain BitBLT, as libvdpau-tegra's host1x_gr2d_blit(): unlike the
++	 * stretch blit it takes start points, so rectangles need no alignment.
++	 */
++	push(&j, OP_SETCL(0, HOST1X_CLASS_GR2D, 0));
++	push(&j, OP_MASK(0x009, 0x9));
++	push(&j, 0x3a);		/* start on the write to DSTPS */
++	push(&j, 0);		/* CMDSEL: 2D */
++	/* CONTROLSECOND, CONTROLMAIN (same depth source, 32 bpp), ROPFADE */
++	push(&j, OP_MASK(0x01e, 0x7));
++	push(&j, 0);
++	push(&j, 1u << 20 | 2u << 16);
++	push(&j, 0xcc);		/* SRCCOPY */
++	push(&j, OP_NONINCR(0x046, 1));
++	push(&j, 0);		/* TILEMODE: linear */
++	/* DSTBA, DSTST, SRCBA, SRCST, SRCSIZE, DSTSIZE, SRCPS, DSTPS */
++	push(&j, OP_MASK(0x02b, 0xf149));
++	push_reloc(&j, &dst->bo, 0, 0);
++	push(&j, dst->pitch);
++	push_reloc(&j, &src->bo, 0, 1);
++	push(&j, src->pitch);
++	push(&j, h << 16 | w);
++	push(&j, h << 16 | w);
++	push(&j, sy << 16 | sx);
++	push(&j, dy << 16 | dx);
++	push(&j, OP_NONINCR(0x000, 1));
++	push(&j, SYNC_COND_OP_DONE << 8 | t->syncpt);
++
++	return submit(t, &j, fence);
++}
++
 +int t2d_wait(struct t2d *t, uint32_t fence, int timeout_ms)
 +{
 +	struct drm_tegra_syncpoint_wait w = { .id = t->syncpt, .threshold = fence };
@@ -1157,10 +1209,10 @@ index 0000000..452a383
 +}
 diff --git a/client/Wayland/tegra/tegra2d.h b/client/Wayland/tegra/tegra2d.h
 new file mode 100644
-index 0000000..ab44a16
+index 0000000..9f0d1eb
 --- /dev/null
 +++ b/client/Wayland/tegra/tegra2d.h
-@@ -0,0 +1,77 @@
+@@ -0,0 +1,82 @@
 +/* SPDX-License-Identifier: MIT */
 +/*
 + * YUV 4:2:0 to RGB conversion and scaling on the Tegra 20 GR2D stretch blit
@@ -1233,6 +1285,11 @@ index 0000000..ab44a16
 +/* Queues a copy of src into dst, both the same size. */
 +int t2d_rgb_copy(struct t2d *t, const struct t2d_rgb *src,
 +		 const struct t2d_rgb *dst, uint32_t *fence);
++
++/* Queues a copy of a w x h rectangle, any position, no alignment needed. */
++int t2d_rgb_blit(struct t2d *t, const struct t2d_rgb *src, uint32_t sx,
++		 uint32_t sy, const struct t2d_rgb *dst, uint32_t dx, uint32_t dy,
++		 uint32_t w, uint32_t h, uint32_t *fence);
 +
 +/* Waits for a fence; 0, -ETIMEDOUT or another negative errno. */
 +int t2d_wait(struct t2d *t, uint32_t fence, int timeout_ms);
@@ -2427,7 +2484,7 @@ index 0000000..e1d3076
 +
 +#endif
 diff --git a/client/Wayland/wlf_channels.c b/client/Wayland/wlf_channels.c
-index 3a11407..0a9ea56 100644
+index 3a11407..44e9705 100644
 --- a/client/Wayland/wlf_channels.c
 +++ b/client/Wayland/wlf_channels.c
 @@ -27,6 +27,9 @@
@@ -2440,7 +2497,15 @@ index 3a11407..0a9ea56 100644
  
  void wlf_OnChannelConnectedEventHandler(void* context, const ChannelConnectedEventArgs* e)
  {
-@@ -49,6 +52,12 @@ void wlf_OnChannelConnectedEventHandler(void* context, const ChannelConnectedEve
+@@ -35,6 +38,7 @@ void wlf_OnChannelConnectedEventHandler(void* context, const ChannelConnectedEve
+ 	WINPR_ASSERT(wlf);
+ 	WINPR_ASSERT(e);
+ 
++	WLog_Print(wlf->log, WLOG_INFO, "channel connected: %s", e->name);
+ 	if (FALSE)
+ 	{
+ 	}
+@@ -49,6 +53,12 @@ void wlf_OnChannelConnectedEventHandler(void* context, const ChannelConnectedEve
  	{
  		wlf_disp_init(wlf->disp, (DispClientContext*)e->pInterface);
  	}
@@ -2453,7 +2518,7 @@ index 3a11407..0a9ea56 100644
  	else
  		freerdp_client_OnChannelConnectedEventHandler(context, e);
  }
-@@ -74,6 +83,12 @@ void wlf_OnChannelDisconnectedEventHandler(void* context, const ChannelDisconnec
+@@ -74,6 +84,12 @@ void wlf_OnChannelDisconnectedEventHandler(void* context, const ChannelDisconnec
  	{
  		wlf_disp_uninit(wlf->disp, (DispClientContext*)e->pInterface);
  	}
@@ -2466,12 +2531,174 @@ index 3a11407..0a9ea56 100644
  	else
  		freerdp_client_OnChannelDisconnectedEventHandler(context, e);
  }
+diff --git a/client/Wayland/wlf_input.c b/client/Wayland/wlf_input.c
+index 91055fa..558965e 100644
+--- a/client/Wayland/wlf_input.c
++++ b/client/Wayland/wlf_input.c
+@@ -408,6 +408,98 @@ BOOL wlf_keyboard_modifiers(freerdp* instance, const UwacKeyboardModifiersEvent*
+ 	       freerdp_client_send_button_event(&wlf->common, FALSE, PTR_FLAGS_MOVE, 0, 0);
+ }
+ 
++static void wlf_touch_remember(wlfContext* wlf, INT32 id, INT32 x, INT32 y)
++{
++	size_t free_slot = ARRAYSIZE(wlf->touch_last);
++
++	for (size_t i = 0; i < ARRAYSIZE(wlf->touch_last); i++)
++	{
++		if (wlf->touch_last[i].used && wlf->touch_last[i].id == id)
++		{
++			wlf->touch_last[i].x = x;
++			wlf->touch_last[i].y = y;
++			return;
++		}
++		if (!wlf->touch_last[i].used && free_slot == ARRAYSIZE(wlf->touch_last))
++			free_slot = i;
++	}
++	if (free_slot < ARRAYSIZE(wlf->touch_last))
++	{
++		wlf->touch_last[free_slot].used = TRUE;
++		wlf->touch_last[free_slot].id = id;
++		wlf->touch_last[free_slot].x = x;
++		wlf->touch_last[free_slot].y = y;
++	}
++}
++
++/* Where the finger was last, already scaled; forgets it. FALSE if unknown. */
++static BOOL wlf_touch_forget(wlfContext* wlf, INT32 id, INT32* x, INT32* y)
++{
++	for (size_t i = 0; i < ARRAYSIZE(wlf->touch_last); i++)
++	{
++		if (wlf->touch_last[i].used && wlf->touch_last[i].id == id)
++		{
++			*x = wlf->touch_last[i].x;
++			*y = wlf->touch_last[i].y;
++			wlf->touch_last[i].used = FALSE;
++			return TRUE;
++		}
++	}
++	return FALSE;
++}
++
++/*
++ * Without the multitouch channel FreeRDP's common code emulates a mouse, but
++ * it never counts the contacts, so it sends no button events at all (3.32).
++ * Do it here: the first finger down presses button 1, moves drag, up releases.
++ */
++static BOOL wlf_touch_as_mouse(wlfContext* wlf, UINT32 type, INT32 id, INT32 x, INT32 y,
++                               BOOL* handled)
++{
++	UINT16 flags = PTR_FLAGS_MOVE;
++
++	*handled = FALSE;
++	if (wlf->common.rdpei)
++		return TRUE;
++	*handled = TRUE;
++
++	switch (type)
++	{
++		case FREERDP_TOUCH_DOWN:
++			if (wlf->touch_mouse)
++				return TRUE;
++			wlf->touch_mouse = TRUE;
++			wlf->touch_mouse_id = id;
++			/* move there first, so the press lands where the finger is */
++			if (!freerdp_client_send_button_event(&wlf->common, FALSE, PTR_FLAGS_MOVE,
++			                                      WINPR_ASSERTING_INT_CAST(UINT16, x),
++			                                      WINPR_ASSERTING_INT_CAST(UINT16, y)))
++				return FALSE;
++			flags = PTR_FLAGS_DOWN | PTR_FLAGS_BUTTON1;
++			break;
++		case FREERDP_TOUCH_MOTION:
++			if (!wlf->touch_mouse || id != wlf->touch_mouse_id)
++				return TRUE;
++			break;
++		case FREERDP_TOUCH_UP:
++			if (!wlf->touch_mouse || id != wlf->touch_mouse_id)
++				return TRUE;
++			wlf->touch_mouse = FALSE;
++			/* Wayland's up carries no position */
++			x = wlf->touch_mouse_x;
++			y = wlf->touch_mouse_y;
++			flags = PTR_FLAGS_BUTTON1;
++			break;
++		default:
++			return TRUE;
++	}
++	wlf->touch_mouse_x = x;
++	wlf->touch_mouse_y = y;
++	return freerdp_client_send_button_event(&wlf->common, FALSE, flags,
++	                                        WINPR_ASSERTING_INT_CAST(UINT16, x),
++	                                        WINPR_ASSERTING_INT_CAST(UINT16, y));
++}
++
+ BOOL wlf_handle_touch_up(freerdp* instance, const UwacTouchUp* ev)
+ {
+ 	int32_t x = 0;
+@@ -419,13 +511,19 @@ BOOL wlf_handle_touch_up(freerdp* instance, const UwacTouchUp* ev)
+ 	wlfContext* wlf = (wlfContext*)instance->context;
+ 	WINPR_ASSERT(wlf);
+ 
+-	x = ev->x;
+-	y = ev->y;
++	/* uwac leaves the position of an up at 0,0: a tap would end as a drag
++	 * into the corner, which cancels every click */
++	if (!wlf_touch_forget(wlf, ev->id, &x, &y))
++		return TRUE;
+ 
+-	if (!scale_signed_coordinates(instance->context, &x, &y, TRUE))
++	BOOL handled = FALSE;
++	if (!wlf_touch_as_mouse(wlf, FREERDP_TOUCH_UP, ev->id, x, y, &handled))
+ 		return FALSE;
++	if (handled)
++		return TRUE;
+ 
+-	return freerdp_client_handle_touch(&wlf->common, FREERDP_TOUCH_UP, ev->id, 0, x, y);
++	/* FreeRDP takes id 0 for a free slot; Wayland numbers fingers from 0 */
++	return freerdp_client_handle_touch(&wlf->common, FREERDP_TOUCH_UP, ev->id + 1, 0, x, y);
+ }
+ 
+ BOOL wlf_handle_touch_down(freerdp* instance, const UwacTouchDown* ev)
+@@ -444,8 +542,16 @@ BOOL wlf_handle_touch_down(freerdp* instance, const UwacTouchDown* ev)
+ 
+ 	if (!scale_signed_coordinates(instance->context, &x, &y, TRUE))
+ 		return FALSE;
++	wlf_touch_remember(wlf, ev->id, x, y);
+ 
+-	return freerdp_client_handle_touch(&wlf->common, FREERDP_TOUCH_DOWN, ev->id, 0, x, y);
++	BOOL handled = FALSE;
++	if (!wlf_touch_as_mouse(wlf, FREERDP_TOUCH_DOWN, ev->id, x, y, &handled))
++		return FALSE;
++	if (handled)
++		return TRUE;
++
++	/* FreeRDP takes id 0 for a free slot; Wayland numbers fingers from 0 */
++	return freerdp_client_handle_touch(&wlf->common, FREERDP_TOUCH_DOWN, ev->id + 1, 0, x, y);
+ }
+ 
+ BOOL wlf_handle_touch_motion(freerdp* instance, const UwacTouchMotion* ev)
+@@ -464,7 +570,14 @@ BOOL wlf_handle_touch_motion(freerdp* instance, const UwacTouchMotion* ev)
+ 
+ 	if (!scale_signed_coordinates(instance->context, &x, &y, TRUE))
+ 		return FALSE;
++	wlf_touch_remember(wlf, ev->id, x, y);
++
++	BOOL handled = FALSE;
++	if (!wlf_touch_as_mouse(wlf, FREERDP_TOUCH_MOTION, ev->id, x, y, &handled))
++		return FALSE;
++	if (handled)
++		return TRUE;
+ 
+-	return freerdp_client_handle_touch(&wlf->common, FREERDP_TOUCH_MOTION, 0,
+-	                                   WINPR_ASSERTING_INT_CAST(uint32_t, ev->id), x, y);
++	/* finger, then pressure: these were swapped */
++	return freerdp_client_handle_touch(&wlf->common, FREERDP_TOUCH_MOTION, ev->id + 1, 0, x, y);
+ }
 diff --git a/client/Wayland/wlf_tegra.c b/client/Wayland/wlf_tegra.c
 new file mode 100644
-index 0000000..cfe274e
+index 0000000..0d961c5
 --- /dev/null
 +++ b/client/Wayland/wlf_tegra.c
-@@ -0,0 +1,834 @@
+@@ -0,0 +1,929 @@
 +/**
 + * FreeRDP: A Remote Desktop Protocol Implementation
 + * Wayland Client: RDPGFX AVC420 without the CPU touching pixels, on Tegra 20
@@ -2498,6 +2725,7 @@ index 0000000..cfe274e
 + */
 +
 +#include <errno.h>
++#include <stdio.h>
 +#include <stdlib.h>
 +#include <string.h>
 +
@@ -2539,6 +2767,7 @@ index 0000000..cfe274e
 +	UINT32 y;
 +	BOOL mapped;
 +	AVCodecContext* codec;
++	struct t2d_rgb scratch; /* the last decoded picture, in RGB */
 +} wlfTegraSurface;
 +
 +struct wlf_tegra
@@ -2837,6 +3066,27 @@ index 0000000..cfe274e
 +
 +	if (!bs)
 +		return ERROR_INVALID_DATA;
++	{
++		static int logged = 0;
++
++		if (logged < 40)
++		{
++			char buf[512] = "";
++			size_t o = 0;
++
++			logged++;
++			for (UINT32 k = 0; k < bs->meta.numRegionRects && k < 8 && o < sizeof(buf) - 40; k++)
++			{
++				const RECTANGLE_16* rc = &bs->meta.regionRects[k];
++				o += (size_t)snprintf(buf + o, sizeof(buf) - o, " [%u,%u-%u,%u]", rc->left,
++				                      rc->top, rc->right, rc->bottom);
++			}
++			WLog_INFO(TAG, "surface %" PRIu32 " dest %" PRIu32 ",%" PRIu32 " %" PRIu32 "x%" PRIu32
++			          " %" PRIu32 " bytes, %" PRIu32 " regions:%s",
++			          cmd->surfaceId, cmd->left, cmd->top, cmd->width, cmd->height, bs->length,
++			          bs->meta.numRegionRects, buf);
++		}
++	}
 +	if (!s->codec && !(s->codec = decoder_new(t)))
 +		return ERROR_INTERNAL_ERROR;
 +
@@ -2851,6 +3101,25 @@ index 0000000..cfe274e
 +		t->bits_size = bs->length + AV_INPUT_BUFFER_PADDING_SIZE;
 +	}
 +	memcpy(t->bits, bs->data, bs->length);
++	{
++		/* debugging: WLF_TEGRA_DUMP=file gets the raw H.264 */
++		static FILE* dump = nullptr;
++		static BOOL checked = FALSE;
++
++		if (!checked)
++		{
++			const char* path = getenv("WLF_TEGRA_DUMP");
++
++			checked = TRUE;
++			if (path)
++				dump = fopen(path, "wb");
++		}
++		if (dump)
++		{
++			(void)fwrite(bs->data, 1, bs->length, dump);
++			(void)fflush(dump);
++		}
++	}
 +	memset(t->bits + bs->length, 0, AV_INPUT_BUFFER_PADDING_SIZE);
 +	t->pkt->data = t->bits;
 +	t->pkt->size = (int)bs->length;
@@ -2865,12 +3134,8 @@ index 0000000..cfe274e
 +	for (;;)
 +	{
 +		struct t2d_yuv yuv = WINPR_C_ARRAY_INIT;
-+		UINT32 dx = s->x + cmd->left;
-+		UINT32 dy = s->y + cmd->top;
 +		UINT32 w = cmd->width;
 +		UINT32 h = cmd->height;
-+		UINT32 dw = 0;
-+		UINT32 dh = 0;
 +
 +		if (!f && !(f = av_frame_alloc()))
 +			return CHANNEL_RC_NO_MEMORY;
@@ -2885,29 +3150,83 @@ index 0000000..cfe274e
 +		/* the picture is the destination rectangle, maybe coded larger */
 +		w = MIN(w, yuv.width);
 +		h = MIN(h, yuv.height);
-+		if (dx >= t->width || dy >= t->height || w < 2 || h < 2)
++		if (w < 2 || h < 2)
 +		{
 +			av_frame_unref(f);
 +			continue;
 +		}
-+		dw = MIN(w, t->width - dx);
-+		dh = MIN(h, t->height - dy);
-+		/* cut, not scale, what sticks out of the output */
-+		yuv.width = dw;
-+		yuv.height = dh;
++		yuv.width = w;
++		yuv.height = h;
 +
-+		if (!frame_target(t, dx == 0 && dy == 0 && dw == t->width && dh == t->height))
++		/*
++		 * Only the region rectangles of the picture are valid, the rest may
++		 * be anything (KRdp leaves it black). Convert the whole picture into
++		 * the surface's scratch buffer, then copy just those.
++		 */
++		if (s->scratch.width < w || s->scratch.height < h)
 +		{
-+			av_frame_free(&f);
-+			return ERROR_INTERNAL_ERROR;
++			if (s->scratch.bo.handle)
++				t2d_rgb_destroy(t->t2d, &s->scratch);
++			r = t2d_rgb_create(t->t2d, MAX(w, s->width), MAX(h, s->height), &s->scratch);
++			if (r)
++			{
++				WLog_ERR(TAG, "can't allocate a scratch buffer: %s", strerror(-r));
++				av_frame_free(&f);
++				return ERROR_INTERNAL_ERROR;
++			}
 +		}
-+		r = t2d_yuv420_to_rgb(t->t2d, &yuv, T2D_CSC_BT709_FULL, &t->back->rgb, dx, dy, dw, dh,
++		r = t2d_yuv420_to_rgb(t->t2d, &yuv, T2D_CSC_BT709_FULL, &s->scratch, 0, 0, w, h,
 +		                      &t->fence);
 +		if (r)
 +		{
 +			WLog_ERR(TAG, "GR2D conversion failed: %s", strerror(-r));
 +			av_frame_free(&f);
 +			return ERROR_INTERNAL_ERROR;
++		}
++		t->fence_pending = TRUE;
++
++		{
++			const RDPGFX_H264_METABLOCK* meta = &bs->meta;
++			BOOL covers_all = FALSE;
++
++			if (meta->numRegionRects == 1)
++			{
++				const RECTANGLE_16* rc = &meta->regionRects[0];
++
++				covers_all = s->x + rc->left == 0 && s->y + rc->top == 0 &&
++				             s->x + rc->right >= t->width && s->y + rc->bottom >= t->height;
++			}
++			if (!frame_target(t, covers_all))
++			{
++				av_frame_free(&f);
++				return ERROR_INTERNAL_ERROR;
++			}
++			for (UINT32 k = 0; k < meta->numRegionRects; k++)
++			{
++				const RECTANGLE_16* rc = &meta->regionRects[k];
++				/* inside the picture, in surface coordinates */
++				const UINT32 left = MAX(rc->left, cmd->left);
++				const UINT32 top = MAX(rc->top, cmd->top);
++				const UINT32 right = MIN(rc->right, cmd->left + w);
++				const UINT32 bottom = MIN(rc->bottom, cmd->top + h);
++				UINT32 ox = s->x + left;
++				UINT32 oy = s->y + top;
++				UINT32 rw = 0;
++				UINT32 rh = 0;
++
++				if (right <= left || bottom <= top || ox >= t->width || oy >= t->height)
++					continue;
++				rw = MIN(right - left, t->width - ox);
++				rh = MIN(bottom - top, t->height - oy);
++				r = t2d_rgb_blit(t->t2d, &s->scratch, left - cmd->left, top - cmd->top,
++				                 &t->back->rgb, ox, oy, rw, rh, &t->fence);
++				if (r)
++				{
++					WLog_ERR(TAG, "GR2D copy failed: %s", strerror(-r));
++					av_frame_free(&f);
++					return ERROR_INTERNAL_ERROR;
++				}
++			}
 +		}
 +		t->fence_pending = TRUE;
 +		t->stat_cmds++;
@@ -2940,6 +3259,8 @@ index 0000000..cfe274e
 +	/* frames of its decoder may still be held for GR2D */
 +	fence_wait(t);
 +	avcodec_free_context(&s->codec);
++	if (s->scratch.bo.handle)
++		t2d_rgb_destroy(t->t2d, &s->scratch);
 +	free(s);
 +}
 +
@@ -2972,6 +3293,7 @@ index 0000000..cfe274e
 +
 +	if (!s)
 +		return CHANNEL_RC_NO_MEMORY;
++	s->scratch.fd = -1;
 +	s->id = pdu->surfaceId;
 +	s->width = pdu->width;
 +	s->height = pdu->height;
@@ -3413,7 +3735,7 @@ index ef5a93a..069e258 100644
  				LeaveCriticalSection(&context->critical);
  				if (r != UWAC_SUCCESS)
 diff --git a/client/Wayland/wlfreerdp.h b/client/Wayland/wlfreerdp.h
-index b472434..219bfd6 100644
+index b472434..0557310 100644
 --- a/client/Wayland/wlfreerdp.h
 +++ b/client/Wayland/wlfreerdp.h
 @@ -30,6 +30,7 @@
@@ -3424,13 +3746,28 @@ index b472434..219bfd6 100644
  
  typedef struct
  {
-@@ -51,6 +52,10 @@ typedef struct
+@@ -51,6 +52,25 @@ typedef struct
  	CRITICAL_SECTION critical;
  	wArrayList* events;
  	FREERDP_REMAP_TABLE* remap_table;
 +
 +	/* RDPGFX straight to the window, see wlf_tegra.c */
 +	BOOL use_tegra;
++
++	/* touch as mouse without RDPEI: the first finger is button 1 */
++	BOOL touch_mouse;
++	INT32 touch_mouse_id;
++	INT32 touch_mouse_x;
++	INT32 touch_mouse_y;
++
++	/* Wayland's touch up has no position: the last one of each finger */
++	struct
++	{
++		INT32 id;
++		INT32 x;
++		INT32 y;
++		BOOL used;
++	} touch_last[16];
 +	wlfTegra* tegra;
  } wlfContext;
  
