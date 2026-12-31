@@ -97,6 +97,8 @@ pub mod abi {
         pub handle: u32,
         pub flags: u32,
         pub mapping: u32,
+        /// HORRIBLE WORKAROUND, see [`super::Tegra::channel_map_iova`].
+        pub iova: u64,
     }
 
     #[repr(C)]
@@ -382,9 +384,27 @@ impl Tegra {
             handle: gem,
             flags: abi::CHANNEL_MAP_READ_WRITE,
             mapping: 0,
+            iova: 0,
         };
         self.ioctl::<CHANNEL_MAP, _>(&mut args)?;
         Ok(args.mapping)
+    }
+
+    /// Like [`Self::channel_map`], also returning the engine's address of
+    /// the memory, 0 from kernels that don't tell it.
+    ///
+    /// HORRIBLE WORKAROUND, see `Handle::real_addr` in nvmap.rs: only
+    /// external/linux's gnome-perf branch returns it, for us.
+    pub fn channel_map_iova(&self, context: u32, gem: u32) -> Result<(u32, u64), Errno> {
+        let mut args = abi::ChannelMap {
+            context,
+            handle: gem,
+            flags: abi::CHANNEL_MAP_READ_WRITE,
+            mapping: 0,
+            iova: 0,
+        };
+        self.ioctl::<CHANNEL_MAP, _>(&mut args)?;
+        Ok((args.mapping, args.iova))
     }
 
     pub fn channel_unmap(&self, context: u32, mapping: u32) -> Result<(), Errno> {

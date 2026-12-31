@@ -146,7 +146,8 @@ const HEAPS: [u32; 3] = [
     abi::HEAP_SYSMEM,
 ];
 
-/// Where fake pin addresses start, see [`Handle::pin_addr`].
+/// Where fake pin addresses start, see [`Handle::pin_addr`]: past the end of
+/// Tegra20's RAM, so they never are real ones.
 const PIN_BASE: u32 = 0x4000_0000;
 
 /// A handle's memory.
@@ -342,6 +343,8 @@ pub struct Handle {
     size: u32,
     memory: OnceLock<Memory>,
     pin_addr: OnceLock<u32>,
+    /// The context and mapping [`Handle::real_addr`] got the address from.
+    addr_mapping: OnceLock<(u32, u32)>,
     /// The layouts of the textures at offsets in it, see stream.rs.
     layouts: Mutex<BTreeMap<u32, Layout>>,
     /// The ends of the last jobs that used it, by syncpoint.
@@ -450,12 +453,50 @@ impl Handle {
         static NEXT: AtomicU32 = AtomicU32::new(PIN_BASE);
         *self.pin_addr.get_or_init(|| {
             let size = self.alloc_size() as u32;
-            let addr = NEXT.fetch_add(size, Ordering::Relaxed);
+            let addr = self
+                .real_addr(size)
+                .unwrap_or_else(|| NEXT.fetch_add(size, Ordering::Relaxed));
             PINS.lock()
                 .unwrap()
                 .insert(addr, (size, Arc::downgrade(self)));
             addr
         })
+    }
+}
+
+impl Handle {
+    /// HORRIBLE WORKAROUND, to be deleted with the blobs: the memory's real
+    /// address for the engines, from a mapping kept for it in a channel of
+    /// our own, if the kernel tells it (external/linux's gnome-perf branch
+    /// only) and it fits below the made-up ones.
+    ///
+    /// The 3D blob writes pin addresses into memory too: in command lists
+    /// that gr3d's fragment sequencer fetches as it shades, nested in the
+    /// ones stream.rs inlines, see [`GR3D_PSEQ_CMD`](crate::stream). Nothing
+    /// relocates those, so with made-up addresses gr3d fetched past the end
+    /// of RAM (tegra-mc fdcdrd EMEM decode errors) and drew without those
+    /// constants and programs. With real ones the blob's memory is right as
+    /// it is, and relocations of them through [`pinned`] give the same
+    /// address. Without an IOMMU (Tegra20) it's a physical address, the same
+    /// for every engine; the kernel's firewall doesn't isolate jobs there
+    /// either, so this tells a process nothing it couldn't reach.
+    fn real_addr(&self, size: u32) -> Option<u32> {
+        static CONTEXT: OnceLock<Option<u32>> = OnceLock::new();
+        const CLASS_GR2D: u32 = 0x51;
+        let tegra = Tegra::get().ok()?;
+        let context = (*CONTEXT.get_or_init(|| tegra.channel_open(CLASS_GR2D).ok().map(|c| c.0)))?;
+        let gem = self.memory()?.gem().handle();
+        let (mapping, iova) = tegra.channel_map_iova(context, gem).ok()?;
+        match u32::try_from(iova) {
+            Ok(addr) if addr != 0 && addr.checked_add(size).is_some_and(|end| end <= PIN_BASE) => {
+                let _ = self.addr_mapping.set((context, mapping));
+                Some(addr)
+            }
+            _ => {
+                let _ = tegra.channel_unmap(context, mapping);
+                None
+            }
+        }
     }
 }
 
@@ -482,7 +523,20 @@ impl Drop for Handle {
         // IDs and pin addresses aren't reused
         HANDLES.lock().unwrap().remove(&self.id);
         if let Some(addr) = self.pin_addr.get() {
-            PINS.lock().unwrap().remove(addr);
+            // a real address may be another handle's by now, of the same
+            // memory, reused
+            let mut pins = PINS.lock().unwrap();
+            if pins
+                .get(addr)
+                .is_some_and(|(_, h)| std::ptr::eq(h.as_ptr(), self))
+            {
+                pins.remove(addr);
+            }
+        }
+        if let Some(&(context, mapping)) = self.addr_mapping.get()
+            && let Ok(tegra) = Tegra::get()
+        {
+            let _ = tegra.channel_unmap(context, mapping);
         }
     }
 }
@@ -654,6 +708,7 @@ impl Nvmap {
             size,
             memory: memory.map(OnceLock::from).unwrap_or_default(),
             pin_addr: OnceLock::new(),
+            addr_mapping: OnceLock::new(),
             layouts: Mutex::default(),
             busy: Mutex::default(),
         });
