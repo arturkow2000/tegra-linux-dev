@@ -1,4 +1,4 @@
-From 1fb633cdd74921c6ddec42c9205c85a95813fbcb Mon Sep 17 00:00:00 2001
+From fc4d99e0c7687ed3c59c87089230b85f5df5f87a Mon Sep 17 00:00:00 2001
 From: Artur Kowalski <noreply@example.invalid>
 Date: Thu, 31 Dec 2026 20:49:35 +0000
 Subject: [PATCH] wlfreerdp: zero-copy RDPGFX AVC420 on Tegra 20 (tegra-vde +
@@ -15,6 +15,7 @@ Subject: [PATCH] wlfreerdp: zero-copy RDPGFX AVC420 on Tegra 20 (tegra-vde +
   and pressure swapped; without RDPEI, emulate button 1 here because the
   common code never counts contacts.
 ---
+ channels/rdpsnd/client/pulse/rdpsnd_pulse.c  |   89 +-
  client/Wayland/CMakeLists.txt                |   23 +
  client/Wayland/protocols/linux-dmabuf-v1.xml |  585 +++++++++
  client/Wayland/tegra/tegra2d.c               |  539 ++++++++
@@ -31,7 +32,7 @@ Subject: [PATCH] wlfreerdp: zero-copy RDPGFX AVC420 on Tegra 20 (tegra-vde +
  uwac/include/uwac/uwac.h                     |   16 +
  uwac/libuwac/uwac-display.c                  |   25 +-
  uwac/libuwac/uwac-window.c                   |    5 +
- 16 files changed, 3692 insertions(+), 9 deletions(-)
+ 17 files changed, 3779 insertions(+), 11 deletions(-)
  create mode 100644 client/Wayland/protocols/linux-dmabuf-v1.xml
  create mode 100644 client/Wayland/tegra/tegra2d.c
  create mode 100644 client/Wayland/tegra/tegra2d.h
@@ -41,6 +42,134 @@ Subject: [PATCH] wlfreerdp: zero-copy RDPGFX AVC420 on Tegra 20 (tegra-vde +
  create mode 100644 client/Wayland/wlf_tegra.c
  create mode 100644 client/Wayland/wlf_tegra.h
 
+diff --git a/channels/rdpsnd/client/pulse/rdpsnd_pulse.c b/channels/rdpsnd/client/pulse/rdpsnd_pulse.c
+index 8242afd..bb0117e 100644
+--- a/channels/rdpsnd/client/pulse/rdpsnd_pulse.c
++++ b/channels/rdpsnd/client/pulse/rdpsnd_pulse.c
+@@ -57,6 +57,13 @@ typedef struct
+ 	UINT32 volume;
+ 	time_t reconnect_delay_seconds;
+ 	time_t reconnect_time;
++
++	/* keeping the queue near the latency target, see rdpsnd_pulse_trim() */
++	pa_usec_t window_start;
++	pa_usec_t window_min;
++	pa_usec_t skip;
++	pa_usec_t dropped;
++	pa_usec_t last_log;
+ } rdpsndPulsePlugin;
+ 
+ static BOOL rdpsnd_check_pulse(rdpsndPulsePlugin* pulse, BOOL haveStream)
+@@ -381,6 +388,10 @@ static BOOL rdpsnd_pulse_open_stream(rdpsndDevicePlugin* device)
+ 	rdpsndPulsePlugin* pulse = (rdpsndPulsePlugin*)device;
+ 	WINPR_ASSERT(pulse);
+ 
++	pulse->window_start = pa_rtclock_now();
++	pulse->window_min = PA_USEC_INVALID;
++	pulse->skip = 0;
++
+ 	if (pa_sample_spec_valid(&pulse->sample_spec) == 0)
+ 	{
+ 		pa_sample_spec_snprint(ss, sizeof(ss), &pulse->sample_spec);
+@@ -420,8 +431,12 @@ static BOOL rdpsnd_pulse_open_stream(rdpsndDevicePlugin* device)
+ 		const size_t val = pa_usec_to_bytes(1000ULL * pulse->latency, &pulse->sample_spec);
+ 		buffer_attr.maxlength = UINT32_MAX;
+ 		buffer_attr.tlength = (val > UINT32_MAX) ? UINT32_MAX : (UINT32)val;
+-		buffer_attr.prebuf = UINT32_MAX;
+-		buffer_attr.minreq = UINT32_MAX;
++		/* start after 10 ms, refill in 5 ms steps, instead of the
++		 * server's defaults, which are sized for far larger targets */
++		buffer_attr.prebuf = (UINT32)pa_usec_to_bytes(10000, &pulse->sample_spec);
++		buffer_attr.minreq = (UINT32)pa_usec_to_bytes(5000, &pulse->sample_spec);
++		if (buffer_attr.prebuf > buffer_attr.tlength)
++			buffer_attr.prebuf = buffer_attr.tlength;
+ 		buffer_attr.fragsize = UINT32_MAX;
+ 		flags |= PA_STREAM_ADJUST_LATENCY;
+ 	}
+@@ -634,6 +649,73 @@ static BOOL rdpsnd_pulse_set_volume(rdpsndDevicePlugin* device, UINT32 value)
+ 	return TRUE;
+ }
+ 
++/* Audio queued in the stream and not played yet, the sink's own latency
++ * left out: written minus read, less what played since the timing info. */
++static BOOL rdpsnd_pulse_queued(rdpsndPulsePlugin* pulse, pa_usec_t* queued, pa_usec_t* sink)
++{
++	const pa_timing_info* ti = pa_stream_get_timing_info(pulse->stream);
++
++	if (!ti || ti->write_index_corrupt || ti->read_index_corrupt)
++		return FALSE;
++
++	const int64_t bytes = ti->write_index - ti->read_index;
++	pa_usec_t q = (bytes > 0) ? pa_bytes_to_usec((uint64_t)bytes, &pulse->sample_spec) : 0;
++
++	if (ti->playing)
++	{
++		const pa_usec_t age = pa_timeval_age(&ti->timestamp);
++		q = (q > age) ? q - age : 0;
++	}
++
++	*queued = q;
++	*sink = ti->sink_usec;
++	return TRUE;
++}
++
++/* Whether to drop a packet of `size` bytes to bring the queue back to the
++ * latency target. tlength is only a target: everything written stays
++ * queued, so after a burst, an underrun or with the two clocks drifting
++ * the delay would only grow. When the queue's minimum over 500 ms, which
++ * network jitter doesn't raise, stays more than 10 ms above the target,
++ * that much is dropped, a packet at a time. */
++static BOOL rdpsnd_pulse_trim(rdpsndPulsePlugin* pulse, size_t size)
++{
++	const pa_usec_t target = 1000ULL * pulse->latency;
++	const pa_usec_t now = pa_rtclock_now();
++	const pa_usec_t duration = pa_bytes_to_usec(size, &pulse->sample_spec);
++	pa_usec_t queued = 0;
++	pa_usec_t sink = 0;
++
++	if (!pulse->latency || !rdpsnd_pulse_queued(pulse, &queued, &sink))
++		return FALSE;
++
++	if (queued < pulse->window_min)
++		pulse->window_min = queued;
++
++	if (now - pulse->window_start >= 500000)
++	{
++		if (pulse->window_min != PA_USEC_INVALID && pulse->window_min > target + 10000)
++			pulse->skip = pulse->window_min - target;
++		pulse->window_start = now;
++		pulse->window_min = PA_USEC_INVALID;
++	}
++
++	if (now - pulse->last_log >= 10000000)
++	{
++		WLog_INFO(TAG, "queued %" PRIu64 " ms, sink %" PRIu64 " ms, target %" PRIu32
++		          " ms, dropped %" PRIu64 " ms",
++		          queued / 1000, sink / 1000, pulse->latency, pulse->dropped / 1000);
++		pulse->last_log = now;
++	}
++
++	if (pulse->skip < duration)
++		return FALSE;
++
++	pulse->skip -= duration;
++	pulse->dropped += duration;
++	return TRUE;
++}
++
+ static UINT rdpsnd_pulse_play(rdpsndDevicePlugin* device, const BYTE* data, size_t size)
+ {
+ 	size_t length = 0;
+@@ -657,6 +739,9 @@ static UINT rdpsnd_pulse_play(rdpsndDevicePlugin* device, const BYTE* data, size
+ 		return 0;
+ 	}
+ 
++	if (rdpsnd_pulse_trim(pulse, size))
++		size = 0;
++
+ 	while (size > 0)
+ 	{
+ 		length = size;
 diff --git a/client/Wayland/CMakeLists.txt b/client/Wayland/CMakeLists.txt
 index dc96b7b..3718afb 100644
 --- a/client/Wayland/CMakeLists.txt
