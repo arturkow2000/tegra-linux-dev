@@ -1,4 +1,4 @@
-From 44490080672bdbad608bc4b26f0dd11f2bc38648 Mon Sep 17 00:00:00 2001
+From 1fb633cdd74921c6ddec42c9205c85a95813fbcb Mon Sep 17 00:00:00 2001
 From: Artur Kowalski <noreply@example.invalid>
 Date: Thu, 31 Dec 2026 20:49:35 +0000
 Subject: [PATCH] wlfreerdp: zero-copy RDPGFX AVC420 on Tegra 20 (tegra-vde +
@@ -22,18 +22,22 @@ Subject: [PATCH] wlfreerdp: zero-copy RDPGFX AVC420 on Tegra 20 (tegra-vde +
  client/Wayland/tegra/tegra_drm.h             | 1182 ++++++++++++++++++
  client/Wayland/wlf_channels.c                |   16 +
  client/Wayland/wlf_input.c                   |  127 +-
+ client/Wayland/wlf_pulse.c                   |   50 +
+ client/Wayland/wlf_pulse.h                   |   27 +
  client/Wayland/wlf_tegra.c                   |  929 ++++++++++++++
  client/Wayland/wlf_tegra.h                   |   35 +
- client/Wayland/wlfreerdp.c                   |   33 +
+ client/Wayland/wlfreerdp.c                   |   40 +
  client/Wayland/wlfreerdp.h                   |   20 +
  uwac/include/uwac/uwac.h                     |   16 +
  uwac/libuwac/uwac-display.c                  |   25 +-
  uwac/libuwac/uwac-window.c                   |    5 +
- 14 files changed, 3608 insertions(+), 9 deletions(-)
+ 16 files changed, 3692 insertions(+), 9 deletions(-)
  create mode 100644 client/Wayland/protocols/linux-dmabuf-v1.xml
  create mode 100644 client/Wayland/tegra/tegra2d.c
  create mode 100644 client/Wayland/tegra/tegra2d.h
  create mode 100644 client/Wayland/tegra/tegra_drm.h
+ create mode 100644 client/Wayland/wlf_pulse.c
+ create mode 100644 client/Wayland/wlf_pulse.h
  create mode 100644 client/Wayland/wlf_tegra.c
  create mode 100644 client/Wayland/wlf_tegra.h
 
@@ -2693,6 +2697,95 @@ index 91055fa..558965e 100644
 +	/* finger, then pressure: these were swapped */
 +	return freerdp_client_handle_touch(&wlf->common, FREERDP_TOUCH_MOTION, ev->id + 1, 0, x, y);
  }
+diff --git a/client/Wayland/wlf_pulse.c b/client/Wayland/wlf_pulse.c
+new file mode 100644
+index 0000000..087f29d
+--- /dev/null
++++ b/client/Wayland/wlf_pulse.c
+@@ -0,0 +1,50 @@
++/**
++ * FreeRDP: A Remote Desktop Protocol Implementation
++ * Wayland Client: the rdpsnd PulseAudio backend, built into the client
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#include <string.h>
++
++#include <freerdp/addin.h>
++
++#include "wlf_pulse.h"
++
++/* rdpsnd_pulse.c, compiled with its entry point renamed to this */
++UINT VCAPITYPE wlf_rdpsnd_pulse_entry(PFREERDP_RDPSND_DEVICE_ENTRY_POINTS pEntryPoints);
++
++static FREERDP_LOAD_CHANNEL_ADDIN_ENTRY_FN wlf_next_provider = nullptr;
++
++/* rdpsnd's "pulse" subsystem from this binary, everything else as before */
++static PVIRTUALCHANNELENTRY wlf_addin_provider(LPCSTR pszName, LPCSTR pszSubsystem, LPCSTR pszType,
++                                               DWORD dwFlags)
++{
++	if (pszName && pszSubsystem && !pszType && strcmp(pszName, "rdpsnd") == 0 &&
++	    strcmp(pszSubsystem, "pulse") == 0)
++		return (PVIRTUALCHANNELENTRY)(void*)wlf_rdpsnd_pulse_entry;
++
++	if (!wlf_next_provider)
++		return nullptr;
++	return wlf_next_provider(pszName, pszSubsystem, pszType, dwFlags);
++}
++
++void wlf_pulse_register(void)
++{
++	FREERDP_LOAD_CHANNEL_ADDIN_ENTRY_FN current = freerdp_get_current_addin_provider();
++
++	if (current == wlf_addin_provider)
++		return;
++	wlf_next_provider = current;
++	(void)freerdp_register_addin_provider(wlf_addin_provider, 0);
++}
+diff --git a/client/Wayland/wlf_pulse.h b/client/Wayland/wlf_pulse.h
+new file mode 100644
+index 0000000..0e14f60
+--- /dev/null
++++ b/client/Wayland/wlf_pulse.h
+@@ -0,0 +1,27 @@
++/**
++ * FreeRDP: A Remote Desktop Protocol Implementation
++ * Wayland Client: the rdpsnd PulseAudio backend, built into the client
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#ifndef FREERDP_CLIENT_WAYLAND_PULSE_H
++#define FREERDP_CLIENT_WAYLAND_PULSE_H
++
++#include <freerdp/client/rdpsnd.h>
++
++/* Lets /sound:sys:pulse find the backend built into the client, for
++ * FreeRDP libraries built without it. Call before the channels load. */
++void wlf_pulse_register(void);
++
++#endif /* FREERDP_CLIENT_WAYLAND_PULSE_H */
 diff --git a/client/Wayland/wlf_tegra.c b/client/Wayland/wlf_tegra.c
 new file mode 100644
 index 0000000..0d961c5
@@ -3670,12 +3763,16 @@ index 0000000..6c32c6c
 +
 +#endif /* FREERDP_CLIENT_WAYLAND_TEGRA_H */
 diff --git a/client/Wayland/wlfreerdp.c b/client/Wayland/wlfreerdp.c
-index ef5a93a..069e258 100644
+index ef5a93a..9340b6e 100644
 --- a/client/Wayland/wlfreerdp.c
 +++ b/client/Wayland/wlfreerdp.c
-@@ -46,6 +46,9 @@
+@@ -45,7 +45,13 @@
+ #include "wlf_cliprdr.h"
  #include "wlf_disp.h"
  #include "wlf_channels.h"
++#if defined(WITH_WAYLAND_PULSE)
++#include "wlf_pulse.h"
++#endif
  #include "wlf_pointer.h"
 +#if defined(WITH_WAYLAND_TEGRA)
 +#include "wlf_tegra.h"
@@ -3683,7 +3780,7 @@ index ef5a93a..069e258 100644
  
  #define TAG CLIENT_TAG("wayland")
  
-@@ -66,6 +69,14 @@ static BOOL wl_update_buffer(wlfContext* context_w, INT32 ix, INT32 iy, INT32 iw
+@@ -66,6 +72,14 @@ static BOOL wl_update_buffer(wlfContext* context_w, INT32 ix, INT32 iy, INT32 iw
  		return FALSE;
  
  	EnterCriticalSection(&context_w->critical);
@@ -3698,7 +3795,18 @@ index ef5a93a..069e258 100644
  	UINT32 x = WINPR_ASSERTING_INT_CAST(UINT16, ix);
  	UINT32 y = WINPR_ASSERTING_INT_CAST(UINT16, iy);
  	UINT32 w = WINPR_ASSERTING_INT_CAST(UINT16, iw);
-@@ -205,6 +216,21 @@ static BOOL wl_pre_connect(freerdp* instance)
+@@ -191,6 +205,10 @@ static BOOL wl_pre_connect(freerdp* instance)
+ 	settings = instance->context->settings;
+ 	WINPR_ASSERT(settings);
+ 
++#if defined(WITH_WAYLAND_PULSE)
++	wlf_pulse_register();
++#endif
++
+ 	if (!freerdp_settings_set_bool(settings, FreeRDP_CertificateCallbackPreferPEM, TRUE))
+ 		return FALSE;
+ 
+@@ -205,6 +223,21 @@ static BOOL wl_pre_connect(freerdp* instance)
  	                                        wlf_OnChannelDisconnectedEventHandler) < 0)
  		return FALSE;
  
@@ -3720,7 +3828,7 @@ index ef5a93a..069e258 100644
  	if (freerdp_settings_get_bool(settings, FreeRDP_Fullscreen))
  	{
  		// Use the resolution of the first display output
-@@ -353,6 +379,13 @@ static BOOL handle_uwac_events(freerdp* instance, UwacDisplay* display)
+@@ -353,6 +386,13 @@ static BOOL handle_uwac_events(freerdp* instance, UwacDisplay* display)
  			case UWAC_EVENT_FRAME_DONE:
  			{
  				EnterCriticalSection(&context->critical);
