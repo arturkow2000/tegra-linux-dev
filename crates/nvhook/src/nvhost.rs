@@ -205,6 +205,16 @@ fn reloc_in_bounds(offset: u32, size: usize) -> bool {
     (offset as i32) < 0 || (offset as usize) < size
 }
 
+/// Says why a job was dropped at flush, on stderr: the blobs only log the
+/// errno, and don't recover. The first ten times, then at powers of two.
+fn flush_failed(what: std::fmt::Arguments) {
+    static FAILED: AtomicU32 = AtomicU32::new(0);
+    let n = FAILED.fetch_add(1, Ordering::Relaxed) + 1;
+    if n <= 10 || n.is_power_of_two() {
+        eprintln!("nvhook: flush failed ({n} so far): {what}");
+    }
+}
+
 /// The second syncpoint the 2D channels report, like downstream's 2D_1. The
 /// blobs never use it: it stayed at 0 in every process, while taking one of
 /// Tegra20's 32 syncpoints for each GL context, a third of them. So it is
@@ -666,24 +676,30 @@ impl Channel {
 
     /// The blobs' gathers, with their relocations by word.
     fn gathers(submit: &Submit) -> Result<Vec<(Vec<u32>, Relocs)>, Errno> {
-        let handle = |id: u32| {
-            nvmap::handle(id)
-                .filter(|h| h.memory().is_some())
-                .ok_or(Errno::NOENT)
-                // TEMPORARY: debugging black frames
-                .inspect_err(|e| events::flush_handle(id, 0, -e.raw_os_error()))
+        let handle = |id: u32, role: &str, offset: u32| match nvmap::handle(id) {
+            Some(h) if h.memory().is_some() => Ok(h),
+            h => {
+                let why = if h.is_some() { "has no memory" } else { "is gone" };
+                flush_failed(format_args!("{role} handle {id:#x}+{offset:#x} {why}"));
+                events::flush_handle(id, offset, -libc::ENOENT);
+                Err(Errno::NOENT)
+            }
         };
         let mut gathers = submit
             .cmdbufs
             .iter()
             .map(|c| {
-                let h = handle(c.mem)?;
+                let h = handle(c.mem, "gather", c.offset)?;
                 Ok((
                     h.memory()
                         .unwrap()
                         .words(c.offset, c.words)
                         // TEMPORARY: debugging black frames
                         .inspect_err(|e| {
+                            flush_failed(format_args!(
+                                "gather {:#x}+{:#x}, {} words: {e:?}",
+                                c.mem, c.offset, c.words
+                            ));
                             events::flush_handle(c.mem, c.offset, -e.raw_os_error())
                         })?,
                     BTreeMap::new(),
@@ -704,11 +720,15 @@ impl Channel {
                 .ok_or(Errno::INVAL)
                 // TEMPORARY: debugging black frames
                 .inspect_err(|_| {
+                    flush_failed(format_args!(
+                        "reloc at {:#x}+{:#x} is in no gather",
+                        r.cmdbuf_mem, r.cmdbuf_offset
+                    ));
                     events::flush_handle(r.cmdbuf_mem, r.cmdbuf_offset, -libc::EINVAL)
                 })?;
             let word = ((r.cmdbuf_offset - c.offset) / 4) as usize;
             let shift = submit.shifts.get(i).map_or(0, |s| s.shift);
-            let target = handle(r.target)?;
+            let target = handle(r.target, "reloc target", r.target_offset)?;
             // TEMPORARY: neither the firewall nor host1x checks it.
             // The offset is signed: for glDrawArrays(first, ...) the blob
             // copies only the vertices drawn and moves an attribute's base
@@ -717,6 +737,10 @@ impl Channel {
             // the end. host1x adds it with 32-bit wraparound.
             let size = target.memory().unwrap().gem().size();
             if !reloc_in_bounds(r.target_offset, size) {
+                flush_failed(format_args!(
+                    "reloc target {:#x}+{:#x} is past its end, {size:#x}",
+                    r.target, r.target_offset
+                ));
                 events::reloc_bounds(r.target, r.target_offset, size as u32);
                 return Err(Errno::INVAL);
             }
